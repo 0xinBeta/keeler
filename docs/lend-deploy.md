@@ -176,29 +176,49 @@ With the keepers remote:
 
 `.github/workflows/live.yml` runs `scripts/check-live.sh` against the live site at 7, 22, 37 and 52
 minutes past each hour, and on `gh workflow run live.yml`. A failed run opens one issue labelled
-`live-check` that mentions the repository owner and holds the script's lines; later failed runs
-leave it open, and the first passing run comments and closes it. GitHub delivers the mention by the
-owner's notification settings (Settings, Notifications): check that mentions reach an address that
-is read. A manual run with `-f network=mainnet` fails the config check on purpose, which opens the
-issue; a normal manual run after it closes it.
+`live-check`, assigned to and mentioning the repository owner, with the script's lines, and locks
+its conversation so only people with write access can comment. Later failed runs leave it open, and
+the first passing run comments and closes it. Only issues the workflow opened count: closing the
+issue by hand during an outage makes the next failing run open a new one.
+
+The job itself fails too, so GitHub also sends its failed-workflow notification, on every failing
+run, to whoever last edited the `schedule` line, by that person's notification settings. That is
+GitHub's documented behaviour and is not tested here. The issue mention and that notification both
+depend on Settings, Notifications: check that they reach an address that is read.
+
+After a merge that changes the workflow, run the drill once:
+
+1. `gh workflow run live.yml -f network=mainnet`: the config check fails on purpose (the run reads
+   the site and changes nothing there).
+2. Confirm the issue opened, assigned to the owner, and that the mention and the failed-run mail
+   arrived.
+3. `gh workflow run live.yml`: a normal run passes and closes the issue.
 
 ### What each line means
 
 A request that times out (30 s), cannot connect or gets a 408, 429, 500, 502, 503 or 504 is tried
 up to four times, 30 s apart, before its `FAIL` line, which ends with the Worker's own message:
 
-- `pools: HTTP 502 The lending keeper could not do this right now.`: a keeper answered with an
-  error. The usual cause is its RPC key refused by Helius: its `/health` then answers 503
-  `{"error":"no chain time"}`.
+- `pools: HTTP 502 The lending keeper could not do this right now.`: the Worker sends this both
+  when a keeper answers with an error and when the reply on the keepers' side is not a keeper's
+  JSON, such as a gateway error page. So it is either the keepers' RPC key (refused by Helius: a
+  keeper's `/health` then answers 503 `{"error":"no chain time"}`) or the CVM or Phala's gateway
+  (Phala dashboard, the CVM's state). Ask `/health` directly to tell which (below).
 - `pools: HTTP 503 Lending is starting up. Try again in a minute.`: the keepers are starting or
   replaying history, or cannot finish starting, for example because their RPC key is refused.
-- `pools: HTTP 502 The lending keeper did not answer.` or `pools: HTTP no answer`: the keepers are
-  unreachable: the CVM is stopped or Phala's gateway is down (Phala dashboard, the CVM's state).
+- `pools: HTTP 502 The lending keeper did not answer.`: no keeper answered the Worker within 10 s:
+  the CVM is stopped or unreachable, or Phala's gateway is down.
 - `pools: at <n> s ago`: the keepers answer, but their figures are more than 20 minutes old (they
-  are computed for 10-minute buckets of chain time).
+  are computed for 10-minute buckets of chain time). This and the `test price` line compare chain
+  time with the runner's clock, so both also fail with healthy keepers when devnet stalls or its
+  clock falls about two minutes behind: compare `solana -ud block-time --output json`
+  (`unix_timestamp` of the latest block) with `date -u +%s`.
 - An HTTP or RPC error on a `balance` or `test price` line: the Worker's own RPC, so its
   `HELIUS_API_KEY` or the Helius plan. `The RPC upstream answered with status 401.` is a refused
-  key; `status 429` is an exhausted plan or Helius's rate limit.
+  key; `The RPC upstream answered with status 429.` is an exhausted plan or Helius's rate limit. A
+  429 can also be the Worker's own limiter: `Too many requests. Wait a minute and try again.` is
+  the per-client `RPC_LIMIT`, `The service is busy. Wait a minute and try again.` the global
+  `RPC_GLOBAL_LIMIT` (`worker/wrangler.jsonc`).
 - `balance <key>: <n> SOL, under the 0.05 SOL floor`: top up that keeper. The primary pays a
   5,000-lamport fee for each test price post, about 0.01 SOL a day, besides its fills and
   liquidations.
@@ -213,7 +233,9 @@ up to four times, 30 s apart, before its `FAIL` line, which ends with the Worker
   string:price hex:0100000000000000` gives the new one.
 - `config: paused true`: the Worker's `PAUSED` is set. `config: network`: the Worker's `NETWORK`,
   or a manual run that asked for another network.
-- `site:`: the Worker or the page's static files.
+- `site:`, or `HTTP no answer (curl exit <n>)` on any line: the Worker or the page's static files,
+  or the Worker did not answer the runner within 30 s (it gives up on each keeper after 10 s, so
+  dead keepers give the 502 line above instead).
 
 ### What to do
 
@@ -221,6 +243,19 @@ up to four times, 30 s apart, before its `FAIL` line, which ends with the Worker
   exhausted plan. A new key goes into the Keychain item `keeler-helius-api-key`, then to the
   keepers with `scripts/deploy-phala.sh` and to the Worker with `wrangler secret put
   HELIUS_API_KEY`.
+- Ask each keeper's `/health` directly. It needs the shared key header and answers 401 without it:
+
+  ```sh
+  curl -sS -H @<(printf 'x-keeler-key: %s\n' "$(security find-generic-password -s keeler-devnet-dealer-http-key -w)") \
+    https://<app id>-47500.<gateway domain>/health
+  ```
+
+  `-47501` is the standby. The app id is under "Where it runs" in the README; the gateway domain is
+  in `phala cvms get` and in the Worker's `LEND_KEEPERS`.
+- The containers' logs are not public. With the pinned CLI in `deploy/phala` (`npm ci
+  --ignore-scripts`) and `PHALA_CLOUD_API_KEY` from the Keychain item `keeler-phala-api-key`:
+  `phala ps --cvm-id keeler-devnet` lists the containers and `phala logs --cvm-id keeler-devnet
+  --tail 200 <container>` prints one's log (the CLI marks `logs` unstable).
 - A deploy to the CVM restarts both keepers, so the check fails for some minutes around it:
   `gh workflow disable live.yml` before, `gh workflow enable live.yml` after.
 - After a fix, `gh workflow run live.yml` checks at once and closes the issue; otherwise it closes

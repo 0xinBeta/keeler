@@ -1,11 +1,12 @@
 name: Live devnet check
 
 # Runs scripts/check-live.sh against the live devnet site every 15 minutes and by hand.
-# The job fails when a check fails. A failed check opens one issue labelled live-check that
-# mentions the repository owner, unless one is open already; the first passing run after it
-# comments and closes that issue. No other issue is read or changed.
+# The job fails when a check fails. A failed check opens one issue labelled live-check, assigned
+# to and mentioning the repository owner, and locks it, unless this workflow's own issue is open
+# already; the first passing run after it comments and closes that issue. Only issues opened by
+# github-actions with that label are read or changed.
 # A manual run can expect another network, which fails the config check on purpose and so
-# exercises the issue path without touching the site.
+# exercises the issue path; it reads the site like any run and changes nothing there.
 # PRICE_ACCOUNT is the devnet test price account: the PDA ["price", vault 1 (u64 LE)] of the
 # deployed lend program CqfpHokrAewSvYhwN6sN8Uazt2UdBootqUj98hSi2ysL. A new deployment of the
 # program changes it.
@@ -60,7 +61,7 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          open=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+          open=$(gh issue list --app github-actions --label "$LABEL" --state open --json number --jq '.[0].number // empty')
           if [[ $OUTCOME == success ]]; then
             if [[ -n $open ]]; then gh issue close "$open" --comment "The live checks pass again: $RUN_URL"; fi
             exit 0
@@ -79,4 +80,5 @@ jobs:
             echo
             echo 'What each failure means: docs/lend-deploy.md, "When the live check fails". This issue closes itself on the first passing run.'
           } >"$RUNNER_TEMP/issue.md"
-          gh issue create --title "The live devnet site is failing its check" --label "$LABEL" --body-file "$RUNNER_TEMP/issue.md"
+          url=$(gh issue create --title "The live devnet site is failing its check" --label "$LABEL" --assignee "$OWNER" --body-file "$RUNNER_TEMP/issue.md")
+          gh issue lock "$url"

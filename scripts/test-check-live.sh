@@ -8,11 +8,13 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 dir=$(mktemp -d)
 
-python3 - "$root/deploy/devnet/build-params.json" "$dir/port" <<'PY' &
+price_account=28xu2oik8hjhvTkRitXM2qQyEKZiM2YdJxc9oKfN4wsb
+python3 - "$root/deploy/devnet/build-params.json" "$dir/port" "$price_account" <<'PY' &
 import base64, json, os, struct, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 params = json.load(open(sys.argv[1]))
+PRICE_ACCOUNT = sys.argv[3]
 PYTH_RECEIVER = "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ"
 
 
@@ -42,12 +44,14 @@ class Stub(BaseHTTPRequestHandler):
         path = "/" + rest
         now = int(time.time())
         if path == "/":
+            if case == "sitedown":
+                return self.send(500, "Internal Server Error", "text/plain")
             return self.send(200, "<!doctype html><title>Keeler</title>", "text/html; charset=utf-8")
         if path == "/api/config":
             return self.send(200, {
                 "network": "devnet", "paused": case == "paused", "faucet": True,
                 "dealers": [{"pubkey": params["keepers"][0]}],
-                "lend": {"programId": params["program_id"], "keepers": params["keepers"]},
+                "lend": {"programId": params["program_id"], "keepers": [] if case == "nokeepers" else params["keepers"]},
             })
         if path == "/api/lend/pools":
             if case == "pools503":
@@ -56,11 +60,13 @@ class Stub(BaseHTTPRequestHandler):
                 return self.send(502, {"error": "The lending keeper could not do this right now."})
             if case == "timeout":
                 time.sleep(3)
-            at = now - now % 600 - (1300 if case == "stale" else 0)
-            return self.send(200, {"pools": [{
+            at = now - now % 600 - (1300 if case == "stale" else 0) + (600 if case == "ahead" else 0)
+            return self.send(200, {"pools": [] if case == "nopools" else [{
                 "mint": params["debt_mint"], "at": at, "size": "5400000000", "utilisationBps": 270,
                 "supplyRateBps": 10, "borrowRateBps": 400, "surplus": "0", "badDebt": "0",
             }]})
+        if path == "/api/rpc" and not self.expected(call):
+            return self.send(200, {"jsonrpc": "2.0", "id": call.get("id"), "error": {"code": -32602, "message": "stub: unexpected call"}})
         if path == "/api/rpc" and call["method"] == "getBalance":
             if case == "rpc429":
                 return self.send(429, {"error": "The RPC upstream answered with status 429."})
@@ -70,12 +76,22 @@ class Stub(BaseHTTPRequestHandler):
             return self.send(200, {"jsonrpc": "2.0", "id": call["id"], "result": {"context": {"slot": 1}, "value": lamports}})
         if path == "/api/rpc" and call["method"] == "getAccountInfo":
             published = now - (300 if case == "oldprice" else 20)
-            data = base64.b64encode(struct.pack("<QQq", 150_000_000_000, 150_000_000, published)).decode()
+            raw = struct.pack("<QQq", 150_000_000_000, 150_000_000, published)
+            data = base64.b64encode(raw[:16] if case == "shortprice" else raw).decode()
             return self.send(200, {"jsonrpc": "2.0", "id": call["id"], "result": {"context": {"slot": 1}, "value": {
                 "data": [data, "base64"], "owner": PYTH_RECEIVER if case == "wrongowner" else params["program_id"], "lamports": 1057920,
                 "executable": False, "rentEpoch": 0, "space": 24,
             }}})
         self.send(404, {"error": "Not found."})
+
+    def expected(self, call):
+        if call.get("jsonrpc") != "2.0":
+            return False
+        if call.get("method") == "getBalance":
+            return call.get("params") in [[k] for k in params["keepers"]]
+        if call.get("method") == "getAccountInfo":
+            return call.get("params") == [PRICE_ACCOUNT, {"encoding": "base64"}]
+        return False
 
 
 server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
@@ -93,7 +109,6 @@ for _ in $(seq 50); do
 done
 port=$(<"$dir/port")
 
-price_account=28xu2oik8hjhvTkRitXM2qQyEKZiM2YdJxc9oKfN4wsb
 wrong=0
 expect() {
     local case=$1 want=$2 network=${3:-devnet} price=${4-$price_account} code=0 fails verdict=ok
@@ -124,4 +139,10 @@ expect lowbalance 'balance [^:]+: 0.000001 SOL, under the 0.05 SOL floor'
 expect oldprice 'test price: published'
 expect wrongowner 'test price: account [^ ]+ owned by rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ'
 expect good skip devnet ''
+expect sitedown 'site: HTTP 500'
+expect ahead 'pools: at -'
+expect nopools 'pools: no pool'
+expect nokeepers 'config: no lending keepers listed|keeper balances: no keeper list'
+expect shortprice 'test price: account [^ ]+ is not 24 bytes'
+expect good 'test price: HTTP 200, RPC error stub: unexpected call' devnet 11111111111111111111111111111111
 exit "$wrong"
