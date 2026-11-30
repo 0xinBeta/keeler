@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs scripts/check-live.sh against a local stub of the site, one case at a
-# time: the healthy case must pass, and each broken case must exit non-zero
+# time: the healthy case must pass, without a test price account it must pass
+# and say that check was skipped, and each broken case must exit non-zero
 # with FAIL lines for its own check only.
 # Usage: scripts/test-check-live.sh
 set -euo pipefail
@@ -12,6 +13,7 @@ import base64, json, os, struct, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 params = json.load(open(sys.argv[1]))
+PYTH_RECEIVER = "rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ"
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -70,7 +72,7 @@ class Stub(BaseHTTPRequestHandler):
             published = now - (300 if case == "oldprice" else 20)
             data = base64.b64encode(struct.pack("<QQq", 150_000_000_000, 150_000_000, published)).decode()
             return self.send(200, {"jsonrpc": "2.0", "id": call["id"], "result": {"context": {"slot": 1}, "value": {
-                "data": [data, "base64"], "owner": params["program_id"], "lamports": 1057920,
+                "data": [data, "base64"], "owner": PYTH_RECEIVER if case == "wrongowner" else params["program_id"], "lamports": 1057920,
                 "executable": False, "rentEpoch": 0, "space": 24,
             }}})
         self.send(404, {"error": "Not found."})
@@ -91,13 +93,16 @@ for _ in $(seq 50); do
 done
 port=$(<"$dir/port")
 
+price_account=28xu2oik8hjhvTkRitXM2qQyEKZiM2YdJxc9oKfN4wsb
 wrong=0
 expect() {
-    local case=$1 want=$2 network=${3:-devnet} code=0 fails verdict=ok
-    CHECK_RETRY_DELAY=1 CHECK_MAX_TIME=2 "$root/scripts/check-live.sh" "http://127.0.0.1:$port/$case" "$network" >"$dir/out" || code=$?
+    local case=$1 want=$2 network=${3:-devnet} price=${4-$price_account} code=0 fails verdict=ok
+    CHECK_RETRY_DELAY=1 CHECK_MAX_TIME=2 "$root/scripts/check-live.sh" "http://127.0.0.1:$port/$case" "$network" ${price:+"$price"} >"$dir/out" || code=$?
     fails=$(grep '^FAIL' "$dir/out" || true)
-    if [[ $want == pass ]]; then
+    if [[ $want == pass || $want == skip ]]; then
         if ((code != 0)) || [[ -n $fails ]]; then verdict=WRONG; fi
+        if [[ $want == pass ]] && grep -q '^skip' "$dir/out"; then verdict=WRONG; fi
+        if [[ $want == skip ]] && ! grep -q '^skip  test price: not checked' "$dir/out"; then verdict=WRONG; fi
     elif ((code == 0)) || [[ -z $fails ]] || grep -v -E "^FAIL  ($want)" <<<"$fails" >/dev/null; then
         verdict=WRONG
     fi
@@ -117,4 +122,6 @@ expect rpcerror 'balance [^:]+: HTTP 200, RPC error Internal error'
 expect rpc429 'balance [^:]+: HTTP 429 The RPC upstream answered with status 429'
 expect lowbalance 'balance [^:]+: 0.000001 SOL, under the 0.05 SOL floor'
 expect oldprice 'test price: published'
+expect wrongowner 'test price: account [^ ]+ owned by rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ'
+expect good skip devnet ''
 exit "$wrong"

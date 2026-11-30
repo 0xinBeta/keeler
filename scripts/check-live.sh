@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Checks the live site through its public API and prints one line per check:
 # "ok" or "FAIL", the figures it read and, for a failed request, the Worker's
-# own message. Exits 1 when any check fails. The test price account and the
-# program that owns it come from deploy/devnet/build-params.json.
+# own message. Exits 1 when any check fails.
 # Usage: scripts/check-live.sh <site url> [expected network, default devnet]
+#        [test price account]
+# The test price account is the lend program's PDA ["price", vault id (u64 LE)];
+# it must be owned by the lend program /api/config reports (lend.programId).
+# Without it that check prints "not checked" (a network without a test price).
 # CHECK_RETRY_DELAY and CHECK_MAX_TIME (seconds, default 30 each) exist for
 # scripts/test-check-live.sh.
 set -uo pipefail
 
-site=${1:?usage: scripts/check-live.sh <site url> [expected network]}
+site=${1:?usage: scripts/check-live.sh <site url> [expected network] [test price account]}
 site=${site%/}
 network=${2:-devnet}
-params=$(cd "$(dirname "$0")/.." && pwd)/deploy/devnet/build-params.json
-program=$(jq -r .program_id "$params")
-price_account=$(jq -r .price_account "$params")
+price_account=${3:-}
+program=
 
 min_lamports=50000000
 max_pool_age=1200
@@ -78,6 +80,7 @@ if [[ $status != 200 ]] || ! jq -e 'type == "object"' "$body" >/dev/null 2>&1; t
     failed_request config
 else
     keepers=$(jq -r '.lend.keepers[]? | strings' "$body")
+    program=$(jq -r '.lend.programId? // empty | strings' "$body")
     read -r got paused < <(jq -r '"\(.network) \(.paused)"' "$body")
     if [[ $got != "$network" ]]; then
         fail "config: network $got, expected $network"
@@ -129,7 +132,11 @@ while read -r keeper; do
     fi
 done <<<"$keepers"
 
-if ! rpc getAccountInfo "$(jq -nc --arg a "$price_account" '[$a, {encoding: "base64"}]')"; then
+if [[ -z $price_account ]]; then
+    printf 'skip  %s\n' "test price: not checked, no account given"
+elif [[ -z $program ]]; then
+    fail "test price: no lend program id from /api/config"
+elif ! rpc getAccountInfo "$(jq -nc --arg a "$price_account" '[$a, {encoding: "base64"}]')"; then
     failed_request "test price"
 else
     read -r owner data < <(jq -r '.result.value | if . == null then "none none" else "\(.owner) \(.data[0])" end' "$body")

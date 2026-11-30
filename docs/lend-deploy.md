@@ -205,6 +205,12 @@ up to four times, 30 s apart, before its `FAIL` line, which ends with the Worker
 - `test price: published <n> s ago`: no keeper is re-posting the test price (the primary every
   45 s, the standby when the primary is 15 s late); `draw` and `liquidate` refuse a price older
   than 90 s, so borrowing and liquidations stop.
+  The account checked is `PRICE_ACCOUNT` in the workflow,
+  `28xu2oik8hjhvTkRitXM2qQyEKZiM2YdJxc9oKfN4wsb`: the PDA `["price", vault 1 (u64 LE)]` of the
+  deployed program, which must own it (the `lend.programId` that `/api/config` reports). It is not
+  `price_account` in `build-params.json`, the Pyth account a mainnet build reads. A new deployment
+  of the program changes the address: `solana find-program-derived-address <program id>
+  string:price hex:0100000000000000` gives the new one.
 - `config: paused true`: the Worker's `PAUSED` is set. `config: network`: the Worker's `NETWORK`,
   or a manual run that asked for another network.
 - `site:`: the Worker or the page's static files.
