@@ -5,6 +5,7 @@ Groth16 in a Pinocchio program that moves notes through the shielded pool), with
 a second, smaller part.
 
 [![CI](https://github.com/0xinBeta/keeler/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/0xinBeta/keeler/actions/workflows/ci.yml)
+[![Live devnet check](https://github.com/0xinBeta/keeler/actions/workflows/live.yml/badge.svg?branch=main)](https://github.com/0xinBeta/keeler/actions/workflows/live.yml)
 
 ![A supply, a borrow, a price drop and a liquidation on devnet](docs/demo.gif)
 
@@ -275,7 +276,19 @@ Continuous integration (`.github/workflows/ci.yml`, on pushes and pull requests 
 circuit and lend SDK native tests, and the web and Worker type checks and unit tests. It does not
 run the Mollusk tests, the local-network tests, the two end-to-end tests or the mock browser suite:
 those are `.github/workflows/slow.yml`, run by hand, which gates nothing. Nothing in CI runs the
-page against a real local keeper or reaches devnet or mainnet.
+page against a real local keeper or reaches devnet or mainnet. CI also runs `shellcheck` on the
+live check's scripts and `scripts/test-check-live.sh`, which runs the check against a local stub
+of the site.
+
+The live check (`.github/workflows/live.yml`, `scripts/check-live.sh`) is the only monitoring of
+the live devnet service: every 15 minutes, through the site's public API, it checks that the page
+loads, `/api/config` reports devnet and no `PAUSED`, `/api/lend/pools` answers with figures from
+the last 20 minutes, each keeper holds at least 0.05 SOL (read through the Worker's RPC, so a
+refused Helius key fails it too) and the test price was posted in the last 3 minutes; it cannot see
+one keeper down while the other answers, the dealer's quotes or `LEND_PAUSED`, and GitHub may start
+scheduled runs late, skip them, or disable the schedule after 60 days without repository activity.
+A failed run opens one issue labelled `live-check` that mentions the owner, and the first passing
+run closes it (`docs/lend-deploy.md`, "When the live check fails").
 
 The keeper image workflow (`.github/workflows/image.yml`) runs on pull requests that touch
 `Dockerfile`, `deploy/` or the workflow, and by hand. It builds the keeper with

@@ -1,0 +1,84 @@
+name: Live devnet check
+
+# Runs scripts/check-live.sh against the live devnet site every 15 minutes and by hand.
+# The job fails when a check fails. A failed check opens one issue labelled live-check, assigned
+# to and mentioning the repository owner, and locks it, unless this workflow's own issue is open
+# already; the first passing run after it comments and closes that issue. Only issues opened by
+# github-actions with that label are read or changed.
+# A manual run can expect another network, which fails the config check on purpose and so
+# exercises the issue path; it reads the site like any run and changes nothing there.
+# PRICE_ACCOUNT is the devnet test price account: the PDA ["price", vault 1 (u64 LE)] of the
+# deployed lend program CqfpHokrAewSvYhwN6sN8Uazt2UdBootqUj98hSi2ysL. A new deployment of the
+# program changes it.
+# Runs only in 0xinBeta/keeler, never in a fork. Runs queue rather than overlap, so two runs
+# cannot both open the issue.
+
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      network:
+        description: The network /api/config must report
+        default: devnet
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: live
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the live devnet site
+    if: github.repository == '0xinBeta/keeler'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SITE: https://keeler.xterminbeta.workers.dev
+      LABEL: live-check
+      PRICE_ACCOUNT: 28xu2oik8hjhvTkRitXM2qQyEKZiM2YdJxc9oKfN4wsb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the site
+        id: check
+        timeout-minutes: 25
+        shell: bash
+        env:
+          NETWORK: ${{ inputs.network || 'devnet' }}
+        run: scripts/check-live.sh "$SITE" "$NETWORK" "$PRICE_ACCOUNT" | tee "$RUNNER_TEMP/check.txt"
+      - name: Open or close the outage issue
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OUTCOME: ${{ steps.check.outcome }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          open=$(gh issue list --app github-actions --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+          if [[ $OUTCOME == success ]]; then
+            if [[ -n $open ]]; then gh issue close "$open" --comment "The live checks pass again: $RUN_URL"; fi
+            exit 0
+          fi
+          if [[ -n $open ]]; then
+            echo "Issue #$open is already open."
+            exit 0
+          fi
+          gh label create "$LABEL" --force --color B60205 --description "Opened and closed by the live devnet check (live.yml)"
+          {
+            echo "@$OWNER the live devnet site failed its check: $RUN_URL"
+            echo
+            echo '```text'
+            tr -d '`' <"$RUNNER_TEMP/check.txt" 2>/dev/null || echo "The check step left no output ($OUTCOME)."
+            echo '```'
+            echo
+            echo 'What each failure means: docs/lend-deploy.md, "When the live check fails". This issue closes itself on the first passing run.'
+          } >"$RUNNER_TEMP/issue.md"
+          url=$(gh issue create --title "The live devnet site is failing its check" --label "$LABEL" --assignee "$OWNER" --body-file "$RUNNER_TEMP/issue.md")
+          gh issue lock "$url"
