@@ -171,3 +171,56 @@ With the keepers remote:
   stops it.
 - A test price set from another machine stays: the CVM keepers have no control file and keep
   re-posting the price on chain until it is set back (`docs/lend-keeper.md`, "The test price").
+
+## When the live check fails
+
+`.github/workflows/live.yml` runs `scripts/check-live.sh` against the live site at 7, 22, 37 and 52
+minutes past each hour, and on `gh workflow run live.yml`. A failed run opens one issue labelled
+`live-check` that mentions the repository owner and holds the script's lines; later failed runs
+leave it open, and the first passing run comments and closes it. GitHub delivers the mention by the
+owner's notification settings (Settings, Notifications): check that mentions reach an address that
+is read. A manual run with `-f network=mainnet` fails the config check on purpose, which opens the
+issue; a normal manual run after it closes it.
+
+### What each line means
+
+A request that times out (30 s), cannot connect or gets a 408, 429, 500, 502, 503 or 504 is tried
+up to four times, 30 s apart, before its `FAIL` line, which ends with the Worker's own message:
+
+- `pools: HTTP 502 The lending keeper could not do this right now.`: a keeper answered with an
+  error. The usual cause is its RPC key refused by Helius: its `/health` then answers 503
+  `{"error":"no chain time"}`.
+- `pools: HTTP 503 Lending is starting up. Try again in a minute.`: the keepers are starting or
+  replaying history, or cannot finish starting, for example because their RPC key is refused.
+- `pools: HTTP 502 The lending keeper did not answer.` or `pools: HTTP no answer`: the keepers are
+  unreachable: the CVM is stopped or Phala's gateway is down (Phala dashboard, the CVM's state).
+- `pools: at <n> s ago`: the keepers answer, but their figures are more than 20 minutes old (they
+  are computed for 10-minute buckets of chain time).
+- An HTTP or RPC error on a `balance` or `test price` line: the Worker's own RPC, so its
+  `HELIUS_API_KEY` or the Helius plan. `The RPC upstream answered with status 401.` is a refused
+  key; `status 429` is an exhausted plan or Helius's rate limit.
+- `balance <key>: <n> SOL, under the 0.05 SOL floor`: top up that keeper. The primary pays a
+  5,000-lamport fee for each test price post, about 0.01 SOL a day, besides its fills and
+  liquidations.
+- `test price: published <n> s ago`: no keeper is re-posting the test price (the primary every
+  45 s, the standby when the primary is 15 s late); `draw` and `liquidate` refuse a price older
+  than 90 s, so borrowing and liquidations stop.
+- `config: paused true`: the Worker's `PAUSED` is set. `config: network`: the Worker's `NETWORK`,
+  or a manual run that asked for another network.
+- `site:`: the Worker or the page's static files.
+
+### What to do
+
+- Before replacing the Helius key, look at the Helius dashboard: a new key does not fix an
+  exhausted plan. A new key goes into the Keychain item `keeler-helius-api-key`, then to the
+  keepers with `scripts/deploy-phala.sh` and to the Worker with `wrangler secret put
+  HELIUS_API_KEY`.
+- A deploy to the CVM restarts both keepers, so the check fails for some minutes around it:
+  `gh workflow disable live.yml` before, `gh workflow enable live.yml` after.
+- After a fix, `gh workflow run live.yml` checks at once and closes the issue; otherwise it closes
+  at the next scheduled run.
+
+The check cannot see one keeper down while the other answers (the Worker fails over to it), the
+dealer's quotes, or `LEND_PAUSED`, which `/api/config` does not report. GitHub may start scheduled
+runs late or skip them, and disables the schedule after 60 days without activity in the
+repository (`gh workflow enable live.yml` turns it back on).
