@@ -3,12 +3,16 @@
 # log and VM config to dstack's own verifier (ghcr.io/dstack-tee/dstack-verifier
 # 0.6.5, pinned by digest below; source and README at
 # https://github.com/Dstack-TEE/dstack/tree/350a0a73ffdb6041bda69118f13d81591870b565/dstack/verifier),
-# which checks the quote with collateral from Intel's PCS, downloads the OS
-# image named by the os-image-hash event and recomputes MRTD and RTMR0 to RTMR2
-# from it and from the VM config. Then requires the verifier to accept the quote,
-# the event log, the OS image hash and the ACPI tables, the image not to be a
-# development image, and the MRTD, RTMR0 to RTMR2 and os-image-hash it reports
-# to equal the values pinned in the attestation file.
+# which checks the quote with collateral from Intel's PCS and recomputes MRTD
+# and RTMR0 to RTMR2 from the VM config: on this CVM's "lite" path, from the
+# measurement document the VM config carries, which the verifier first checks
+# against the config's os_image_hash, and from ACPI tables it regenerates for
+# the declared VM shape; it downloads no image, so it does not say whether the
+# image is a development one. Then requires the verifier to accept the quote,
+# the event log, the OS image hash and the ACPI tables, and not to call the
+# image a development image; the os_image_hash in the VM config and the one
+# the verifier reports to equal the pinned os-image-hash; and the MRTD and
+# RTMR0 to RTMR2 of the quote it accepted to equal the pinned ones.
 # Prints one line per check, "ok" or "FAIL", and exits 1 when any fails.
 # Usage: scripts/derive-measurements.sh <site url> <attestation.json>
 # DERIVE_VERIFIER (an executable given the request file that prints the
@@ -91,15 +95,14 @@ fi
 for flag in quote_verified event_log_verified os_image_hash_verified acpi_tables_verified; do
     if jq -e --arg f "$flag" '.details[$f] == true' "$d" >/dev/null; then ok "$flag"; else fail "$flag: $(jq -r --arg f "$flag" '.details[$f]' "$d")"; fi
 done
-if jq -e '.details.os_image_is_dev == false' "$d" >/dev/null; then
-    ok "os image: production, version $(jq -r '.details.os_image_version' "$d")"
-else
-    fail "os image: os_image_is_dev is $(jq -r '.details.os_image_is_dev' "$d")"
-fi
+case $(jq -r '.details.os_image_is_dev' "$d") in
+    false) ok "os image: production, version $(jq -r '.details.os_image_version' "$d")" ;;
+    null) ok "os image: development or not is not reported on this path; the pinned os-image-hash names the release" ;;
+    *) fail "os image: os_image_is_dev is $(jq -r '.details.os_image_is_dev' "$d")" ;;
+esac
 
 compare() {
-    local name=$1 got want
-    got=$(jq -r --arg f "$2" '.details.app_info[$f] // empty | strings | ascii_downcase' "$d")
+    local name=$1 got=$2 want
     want=$(jq -r "$3 // empty | strings" "$pins")
     if [[ -z $want ]]; then
         fail "$name: no pinned value in $pins (derived $got)"
@@ -109,9 +112,15 @@ compare() {
         ok "$name: $got"
     fi
 }
-compare mrtd mrtd .mrtd
-compare rtmr0 rtmr0 .rtmr0
-compare rtmr1 rtmr1 .rtmr1
-compare rtmr2 rtmr2 .rtmr2
-compare os-image-hash os_image_hash '.events["os-image-hash"]'
+quote=$(jq -r '.quote' "$dir/reply.json")
+if [[ ${quote:0:4} == 0400 && ${quote:8:8} == 81000000 && ${#quote} -ge 1264 ]]; then
+    compare mrtd "${quote:368:96}" .mrtd
+    compare rtmr0 "${quote:752:96}" .rtmr0
+    compare rtmr1 "${quote:848:96}" .rtmr1
+    compare rtmr2 "${quote:944:96}" .rtmr2
+else
+    fail "quote: not a version 4 TDX quote"
+fi
+compare "vm config os_image_hash" "$(jq -r '.vmConfig | fromjson? | .os_image_hash // empty | strings' "$dir/reply.json")" '.events["os-image-hash"]'
+compare os-image-hash "$(jq -r '.details.app_info.os_image_hash // empty | strings | ascii_downcase' "$d")" '.events["os-image-hash"]'
 exit "$failed"
