@@ -5,6 +5,7 @@ macro_rules! log {
     ($($t:tt)*) => { $crate::config::log(format_args!($($t)*)) };
 }
 
+pub mod attest;
 pub mod chain;
 pub mod config;
 pub mod dealer;

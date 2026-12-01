@@ -146,7 +146,7 @@ fn decimal(s: &str) -> Option<u64> {
         .flatten()
 }
 
-fn verify(key: &Address, message: &[u8], sig: &[u8; 64]) -> bool {
+pub fn verify(key: &Address, message: &[u8], sig: &[u8; 64]) -> bool {
     PublicKey::from_ed25519(key.as_array()).verify_message(message, sig)
 }
 

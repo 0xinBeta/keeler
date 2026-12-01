@@ -109,6 +109,7 @@ not that feature, are what make it a mainnet keeper.
 | `state_file` | Default `~/.local/state/keeler/keeper-<keeper pubkey>.json`. A leading `~/` here and in `pause_file` is the home directory |
 | `pause_file` | While this file exists: no new supply tickets or fills, no deposit tickets or fills that open a position, no borrowing |
 | `price` | `test`: the vault's test price account (local networks, devnet). `pyth`: the vault's Pyth `PriceUpdateV2` account compiled into the program |
+| `attestation` | Optional, `{"dstack": "<socket path>"}`: the dstack guest agent's unix socket (`/var/run/dstack.sock` in a dstack CVM), from which `/lend/attestation` gets a TDX quote (`docs/lend-api.md`, "Attestation"). Without it the route answers 404. Nothing reads the socket until a request comes, so a missing or unreadable socket only makes the route answer 503 |
 | `price_refresh_secs` | `price: "test"` only: how often the keeper re-posts the test price (5 to 80, default 45; the program refuses a price older than 90 s, the keeper's own draws one older than 65 s) |
 | `limits.max_pool_size` | Most the pool may hold: supply plus open supply tickets, checked at the ticket and again at the fill (a supply that no longer fits waits out its expiry and is refunded) |
 | `limits.max_supply_per_wallet` | Most one wallet may have supplied: its receipts' value plus its open supply tickets |
@@ -170,12 +171,45 @@ them coarse in `/lend/pools`; while the bad debt exceeds the surplus, borrowing 
 | `keeler lend-set-price <keeper config> <vault> <price> <confidence>` | Writes the vault's test price (debt base units per collateral base unit x 1e12, so $10 per tSOL in tUSD is `10000000000`) and saves it as the value a running keeper keeps posting. Refused when `network` is `mainnet` or `price` is not `test`; the program refuses it in a build without `test-price` |
 | `keeler lend-fund <keeper config> <amount>` | Shields `amount` (base units) of the debt token from the keeper key's own token account to the keeper's lend address, where its liquidations pay from. The keeper key pays the fee |
 | `keeler lend-balance <keeper config>` | The debt token and the collateral held privately at the keeper's lend address, and the largest position's debt in its state file (with a note when the funds are short) |
+| `keeler attest-check <site url> <dir>` | Checks the attestation of every keeper the binary was compiled with, through the site's `/api/lend/attestation`; below |
 | `keeler lend-sweep <keeper config>` | Unshields the collateral liquidations paid to the keeper's lend address to the keeper key's public account, four notes per transaction. Refused when there is no separate `pool_key` (the lend address is then the dealer's own wallet and its SOL is swap inventory) |
 
 Each keeper liquidates from its own lend address (its key under the pool viewing key), so fund
 every keeper of the set, the standby too, with at least the largest position's debt, and sweep
 what liquidations pay in. A running keeper checks once a minute and logs a warning while its
 balance is under the largest position's debt.
+
+### `keeler attest-check`
+
+`keeler attest-check <site url> <dir>` reads `attestation.json`, `app-compose.json` and
+`docker-compose.yml` from `<dir>` (`deploy/phala` for the devnet CVM), prints the program id, keeper
+set and pool viewing key the binary was compiled with, then for each keeper of that set draws a
+32-byte nonce, asks `<site>/api/lend/attestation?keeper=<address>&nonce=<hex>` (a 503 is retried
+three times, 5 s apart) and prints one line per check, `<keeper> <check>: ok|FAIL <value read>`. It
+exits non-zero when any check fails. A plain `cargo build` compiles fixture values, so build it with
+`scripts/build-keeper.sh deploy/devnet/build-params.json <target dir>`, or run the published image.
+
+- `quote`: verified with `dcap-qvl` against Intel's root, with collateral fetched from Intel's PCS
+  (`https://api.trustedservices.intel.com`, which must be reachable) at the local clock. It refuses
+  a debug TD and a revoked TCB.
+- `platform` is `dstack-tdx`; `keeper` is the address asked; `tcb status` is one listed in
+  `attestation.json` (`tcb_status`, dcap-qvl's names such as `UpToDate`), advisory ids printed;
+  `not debug`: the TD attributes' debug bit is clear.
+- `report_data` is the binding (`docs/lend-api.md`, "Attestation") recomputed from the nonce and the
+  compiled values; `signature` verifies under the keeper's address.
+- `mrtd`, `rtmr0`, `rtmr1`, `rtmr2` equal `attestation.json`.
+- `rtmr3`: the event log's register-3 entries replayed, `digest = SHA-384(le32(0x08000001) ‖ ":" ‖
+  name ‖ ":" ‖ payload)` and `rtmr3 = SHA-384(rtmr3 ‖ digest)` from 48 zero bytes, equal the quote's.
+  The replay refuses another event type, a name with ":", a stated digest that is not the payload's,
+  an entry with `"version"` other than 1, any entry after `system-ready`, and a log without one.
+- Each event `attestation.json` pins in `events` (name to payload hex; `app-id`, `os-image-hash` and
+  `key-provider` are required) appears exactly once with that payload. `instance-id` is printed.
+- `app-compose`: the reply's `appCompose` is byte for byte `app-compose.json`; `compose-hash`: the
+  `compose-hash` event appears once and is its SHA-256; `docker-compose`: its `docker_compose_file`
+  is byte for byte `docker-compose.yml`.
+
+`attestation.json` is `{"mrtd", "rtmr0", "rtmr1", "rtmr2": 96 lowercase hex, "events": {name: hex},
+"tcb_status": [...]}`; a missing or malformed value, or any other field, is refused.
 
 ## The test price
 

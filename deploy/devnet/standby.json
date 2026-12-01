@@ -49,6 +49,9 @@
       "http://127.0.0.1:8788"
     ],
     "role": "standby",
-    "state_file": "/data/keeper-standby.json"
+    "state_file": "/data/keeper-standby.json",
+    "attestation": {
+      "dstack": "/var/run/dstack.sock"
+    }
   }
 }
