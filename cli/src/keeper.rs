@@ -909,6 +909,9 @@ pub struct Keeper<'a, L> {
     /// The keeper key is sealed in the enclave: the keeper creates the
     /// reserve and shields its own debt token by itself.
     sealed: bool,
+    /// The minute's funds check came due: a sealed keeper shields after the
+    /// pass.
+    shield_due: AtomicBool,
     /// Held while the keeper runs: one keeper per state file.
     _lock: std::fs::File,
 }
@@ -1164,6 +1167,7 @@ impl<'a, L: Ledger> Keeper<'a, L> {
             attesting: Mutex::new(()),
             app_compose: OnceLock::new(),
             sealed: false,
+            shield_due: AtomicBool::new(false),
             _lock: lock,
         };
         k.recover()?;
@@ -1180,15 +1184,27 @@ impl<'a, L: Ledger> Keeper<'a, L> {
     /// set: creates the reserve when the chain shows none. A failure is
     /// logged, and the next start tries again.
     pub fn start(&self) {
-        let Some(admin) = self.cfg.admin_key.as_ref().filter(|_| self.sealed) else {
-            return;
+        let absent = self.snapshot().is_ok_and(|b| b.reserve.is_none());
+        let admin = match (self.sealed, &self.cfg.admin_key) {
+            (true, Some(admin)) => admin,
+            (true, None) if absent => {
+                return log!(
+                    "lend: no reserve found; this sealed keeper creates it at start once \
+                     lend.admin_key is set"
+                )
+            }
+            (false, _) if absent => {
+                return log!("lend: no reserve found; run `keeler lend-init-reserve` once")
+            }
+            _ => return,
         };
         match admin.keypair().and_then(|a| self.create_reserve(&a)) {
             Ok(Some(sig)) => log!("lend: reserve created: {sig}"),
             Ok(None) => {}
-            Err(e) => {
-                log!("lend: the reserve could not be created; the next start tries again: {e:#}")
-            }
+            Err(e) => log!(
+                "lend: the reserve could not be created; send SOL to the keeper key and \
+                 restart the keeper: {e:#}"
+            ),
         }
     }
 
@@ -1230,9 +1246,6 @@ impl<'a, L: Ledger> Keeper<'a, L> {
         self.resolve()?;
         self.merge_history(&self.keepers, true)?;
         let book = self.snapshot()?;
-        if book.reserve.is_none() {
-            log!("lend: no reserve found; run `keeler lend-init-reserve` once");
-        }
         log!(
             "lend: recovered reserve {}, {} receipts, {} positions, {} pending",
             if book.reserve.is_some() {
@@ -1542,6 +1555,14 @@ impl<'a, L: Ledger> Keeper<'a, L> {
     /// One pass: settle, then run the most urgent job, if any. True when a
     /// job ran.
     pub fn step(&self) -> Result<bool> {
+        let ran = self.pass();
+        if self.shield_due.swap(false, Ordering::Relaxed) {
+            self.shield_own();
+        }
+        ran
+    }
+
+    fn pass(&self) -> Result<bool> {
         self.resolve()?;
         // The peers' new transactions, every pass: a deposit by one of them
         // spends no reserve, so nothing else would show it.
@@ -1652,9 +1673,7 @@ impl<'a, L: Ledger> Keeper<'a, L> {
         }
         *at = now;
         drop(at);
-        if self.sealed {
-            self.shield_own();
-        }
+        self.shield_due.store(self.sealed, Ordering::Relaxed);
         let largest = match largest_debt(book, r) {
             Ok(0) => return,
             Ok(d) => d,
@@ -1674,11 +1693,11 @@ impl<'a, L: Ledger> Keeper<'a, L> {
         }
     }
 
-    /// Shields whatever debt token the keeper key's own account holds to its
-    /// lend address.
+    /// Shields the debt token the keeper key's own account holds to its lend
+    /// address, once it is at least the smallest supply.
     fn shield_own(&self) {
         match self.ledger.debt_public() {
-            Ok(0) => {}
+            Ok(amount) if amount < self.cfg.min_supply() => {}
             Ok(amount) => match self.ledger.shield(amount) {
                 Ok(sig) => {
                     log!("lend: shielded {amount} of the debt token to the lend address: {sig}")
