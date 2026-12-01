@@ -23,7 +23,7 @@ use solana_signer::Signer;
 use crate::lend_auth::{hex_bytes, to_hex};
 
 pub const PLATFORM: &str = "dstack-tdx";
-const AGENT_DEADLINE: Duration = Duration::from_secs(20);
+pub(crate) const AGENT_DEADLINE: Duration = Duration::from_secs(20);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 const MAX_AGENT_REPLY: usize = 1 << 20;
 const RUNTIME_EVENT: u32 = 0x0800_0001;
@@ -73,7 +73,7 @@ fn lower_hex(s: &str) -> Option<Vec<u8>> {
         .flatten()
 }
 
-fn agent_request(method: &str, path: &str, body: &str) -> String {
+pub(crate) fn agent_request(method: &str, path: &str, body: &str) -> String {
     format!(
         "{method} {path} HTTP/1.1\r\nHost: dstack\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -110,7 +110,7 @@ fn complete_200_body(reply: &[u8], peer_closed: bool) -> Result<Option<&[u8]>> {
     }
 }
 
-fn agent(socket: &Path, request: &str, until: Instant) -> Result<Vec<u8>> {
+pub(crate) fn agent(socket: &Path, request: &str, until: Instant) -> Result<Vec<u8>> {
     let left = || {
         let d = until.saturating_duration_since(Instant::now());
         ensure!(!d.is_zero(), "the guest agent took too long");
@@ -156,6 +156,15 @@ struct TcbInfo {
     app_compose: String,
 }
 
+/// The app-compose text the guest agent at `socket` reports in `Info`.
+pub(crate) fn app_compose(socket: &Path, until: Instant) -> Result<String> {
+    let info: InfoReply =
+        serde_json::from_slice(&agent(socket, &agent_request("GET", "/Info", ""), until)?)
+            .context("Info")?;
+    let tcb: TcbInfo = serde_json::from_str(&info.tcb_info).context("Info tcb_info")?;
+    Ok(tcb.app_compose)
+}
+
 /// The `/lend/attestation` reply for `nonce`, from the guest agent at
 /// `socket`. `compose` keeps the app-compose text after the first read.
 pub fn evidence(
@@ -178,11 +187,8 @@ pub fn evidence(
     let app_compose = match compose.get() {
         Some(c) => c,
         None => {
-            let info: InfoReply =
-                serde_json::from_slice(&agent(socket, &agent_request("GET", "/Info", ""), until)?)
-                    .context("Info")?;
-            let tcb: TcbInfo = serde_json::from_str(&info.tcb_info).context("Info tcb_info")?;
-            compose.get_or_init(|| tcb.app_compose)
+            let text = app_compose(socket, until)?;
+            compose.get_or_init(|| text)
         }
     };
     Ok(json!({

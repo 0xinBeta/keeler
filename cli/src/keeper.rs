@@ -203,7 +203,8 @@ pub struct Lend {
     /// `network.priority_fee`.
     #[serde(default)]
     pub liquidation_priority_fee: Option<u64>,
-    /// The admin key, only for `keeler lend-init-reserve`.
+    /// The admin key, for `keeler lend-init-reserve`, and for a keeper
+    /// whose key is sealed, which creates the reserve itself.
     #[serde(default)]
     pub admin_key: Option<KeySource>,
     /// Default `~/.local/state/keeler/keeper-<pubkey>.json`. A leading
@@ -224,6 +225,10 @@ pub struct Lend {
     /// refuses one older than 90 s); default 45.
     #[serde(default)]
     pub price_refresh_secs: Option<u64>,
+    /// With the test price, on the primary: the price to keep posting while
+    /// no control file names one.
+    #[serde(default)]
+    pub test_price: Option<TestPrice>,
     /// Where `/lend/attestation` gets its evidence; without it the route
     /// answers 404.
     #[serde(default)]
@@ -271,6 +276,11 @@ impl Lend {
         ensure!(
             self.price == LendPrice::Pyth || !self.mainnet(),
             "the test price is for local networks and devnet"
+        );
+        ensure!(
+            self.test_price.is_none()
+                || (self.price == LendPrice::Test && !self.mainnet() && self.role == Role::Primary),
+            "lend.test_price is for the primary keeper with lend.price \"test\", never on mainnet"
         );
         ensure!(
             (5..=80).contains(&self.price_refresh()),
@@ -831,6 +841,13 @@ pub trait Ledger: Sync {
     /// The debt token the keeper holds privately at its lend address: what
     /// its liquidations pay from.
     fn debt_held(&self) -> Result<u64>;
+    /// The debt token in the keeper key's own public token account.
+    fn debt_public(&self) -> Result<u64>;
+    /// Shields `amount` of the debt token from the keeper key's own token
+    /// account to its lend address; the signature.
+    fn shield(&self, amount: u64) -> Result<String>;
+    /// Creates the pool's reserve, `admin` co-signing; the signature.
+    fn init_reserve(&self, admin: &Keypair) -> Result<String>;
     /// Every reserve, receipt and position the transactions `payer` (a
     /// keeper of the set) paid for, newer than signature `after`, created,
     /// recovered from the chain with the pool viewing key and the writer
@@ -889,6 +906,12 @@ pub struct Keeper<'a, L> {
     dropped: Mutex<HashMap<(String, u64), Instant>>,
     attesting: Mutex<()>,
     app_compose: OnceLock<String>,
+    /// The keeper key is sealed in the enclave: the keeper creates the
+    /// reserve and shields its own debt token by itself.
+    sealed: bool,
+    /// The minute's funds check came due: a sealed keeper shields after the
+    /// pass.
+    shield_due: AtomicBool,
     /// Held while the keeper runs: one keeper per state file.
     _lock: std::fs::File,
 }
@@ -941,7 +964,7 @@ fn accrued(note: &Note, now: u64) -> Result<core::Reserve> {
     core::accrue(&r, now.max(r.last_update), core::TUSD_POOL.fee_bps).map_err(|e| anyhow!("{e}"))
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
     getrandom::getrandom(&mut b).map_err(|e| anyhow!("randomness: {e}"))?;
     Ok(b)
@@ -1143,10 +1166,56 @@ impl<'a, L: Ledger> Keeper<'a, L> {
             dropped: Mutex::default(),
             attesting: Mutex::new(()),
             app_compose: OnceLock::new(),
+            sealed: false,
+            shield_due: AtomicBool::new(false),
             _lock: lock,
         };
         k.recover()?;
         Ok(k)
+    }
+
+    /// Marks a keeper whose key is sealed ([`Parts::sealed`]).
+    pub fn sealed(mut self, sealed: bool) -> Self {
+        self.sealed = sealed;
+        self
+    }
+
+    /// At start, for a keeper whose key is sealed and with `lend.admin_key`
+    /// set: creates the reserve when the chain shows none. A failure is
+    /// logged, and the next start tries again.
+    pub fn start(&self) {
+        let absent = self.snapshot().is_ok_and(|b| b.reserve.is_none());
+        let admin = match (self.sealed, &self.cfg.admin_key) {
+            (true, Some(admin)) => admin,
+            (true, None) if absent => {
+                return log!(
+                    "lend: no reserve found; this sealed keeper creates it at start once \
+                     lend.admin_key is set"
+                )
+            }
+            (false, _) if absent => {
+                return log!("lend: no reserve found; run `keeler lend-init-reserve` once")
+            }
+            _ => return,
+        };
+        match admin.keypair().and_then(|a| self.create_reserve(&a)) {
+            Ok(Some(sig)) => log!("lend: reserve created: {sig}"),
+            Ok(None) => {}
+            Err(e) => log!(
+                "lend: the reserve could not be created; send SOL to the keeper key and \
+                 restart the keeper: {e:#}"
+            ),
+        }
+    }
+
+    /// Creates the reserve unless [`Keeper::recover`] found one; `None` when
+    /// it did. The program refuses a second reserve.
+    fn create_reserve(&self, admin: &Keypair) -> Result<Option<String>> {
+        if self.snapshot()?.reserve.is_some() {
+            return Ok(None);
+        }
+        let _lane = self.lane.lock().map_err(|_| anyhow!("lane poisoned"))?;
+        self.ledger.init_reserve(admin).map(Some)
     }
 
     /// The other keepers of the set.
@@ -1177,9 +1246,6 @@ impl<'a, L: Ledger> Keeper<'a, L> {
         self.resolve()?;
         self.merge_history(&self.keepers, true)?;
         let book = self.snapshot()?;
-        if book.reserve.is_none() {
-            log!("lend: no reserve found; run `keeler lend-init-reserve` once");
-        }
         log!(
             "lend: recovered reserve {}, {} receipts, {} positions, {} pending",
             if book.reserve.is_some() {
@@ -1489,6 +1555,14 @@ impl<'a, L: Ledger> Keeper<'a, L> {
     /// One pass: settle, then run the most urgent job, if any. True when a
     /// job ran.
     pub fn step(&self) -> Result<bool> {
+        let ran = self.pass();
+        if self.shield_due.swap(false, Ordering::Relaxed) {
+            self.shield_own();
+        }
+        ran
+    }
+
+    fn pass(&self) -> Result<bool> {
         self.resolve()?;
         // The peers' new transactions, every pass: a deposit by one of them
         // spends no reserve, so nothing else would show it.
@@ -1599,6 +1673,7 @@ impl<'a, L: Ledger> Keeper<'a, L> {
         }
         *at = now;
         drop(at);
+        self.shield_due.store(self.sealed, Ordering::Relaxed);
         let largest = match largest_debt(book, r) {
             Ok(0) => return,
             Ok(d) => d,
@@ -1615,6 +1690,21 @@ impl<'a, L: Ledger> Keeper<'a, L> {
             ),
             Ok(_) => {}
             Err(e) => log!("lend: the keeper's own balance: {e:#}"),
+        }
+    }
+
+    /// Shields the debt token the keeper key's own account holds to its lend
+    /// address, once it is at least the smallest supply.
+    fn shield_own(&self) {
+        match self.ledger.debt_public() {
+            Ok(amount) if amount < self.cfg.min_supply() => {}
+            Ok(amount) => match self.ledger.shield(amount) {
+                Ok(sig) => {
+                    log!("lend: shielded {amount} of the debt token to the lend address: {sig}")
+                }
+                Err(e) => log!("lend: shielding {amount} of the debt token: {e:#}"),
+            },
+            Err(e) => log!("lend: the keeper key's debt-token account: {e:#}"),
         }
     }
 
@@ -1971,14 +2061,16 @@ impl<'a, L: Ledger> Keeper<'a, L> {
     }
 
     /// With the test price only: posts the price `keeler lend-set-price`
-    /// last named (its control file), else the one on chain again, whenever
-    /// the chain's is older than `price_refresh_secs` or is not that price.
+    /// last named (its control file), else `lend.test_price`, else the one
+    /// on chain again, whenever the chain's is older than
+    /// `price_refresh_secs` or is not that price.
     /// True when it posted.
     pub fn refresh_price(&self) -> Result<bool> {
         if self.cfg.price != LendPrice::Test || self.cfg.mainnet() {
             return Ok(false);
         }
-        let want = read_price_file(&price_file(&self.state))?;
+        let want =
+            read_price_file(&price_file(&self.state))?.or_else(|| self.cfg.test_price.clone());
         let vault = want.as_ref().map_or(vault1().id, |w| w.vault);
         let now = self.ledger.now()?;
         let have = self.ledger.quote(vault).ok();
@@ -3061,6 +3153,8 @@ pub struct Parts {
     pub signer: Keypair,
     pub chain: crate::lend_chain::LendChain,
     pub state: PathBuf,
+    /// The keeper key is a `sealed` source.
+    pub sealed: bool,
 }
 
 /// Loads the keeper key (`lend.key`, else `default`) and the pool key
@@ -3110,6 +3204,7 @@ pub fn connect(
         signer,
         chain,
         state,
+        sealed: matches!(key_source, KeySource::Sealed(_)),
     })
 }
 
@@ -3150,7 +3245,8 @@ pub fn run_standalone(cfg: &KeeperConfig, stop: &AtomicBool) -> Result<()> {
         "the HTTP key must be at least 16 characters"
     );
     let p = connect(&cfg.lend, &cfg.network, &cfg.key)?;
-    let keeper = Keeper::open(&cfg.lend, &p.chain, &p.signer, p.state.clone())?;
+    let keeper = Keeper::open(&cfg.lend, &p.chain, &p.signer, p.state.clone())?.sealed(p.sealed);
+    keeper.start();
     let listener = std::net::TcpListener::bind(cfg.http.listen)?;
     let health = Health(&p.chain);
     log!("keeper: serving {}", cfg.http.listen);
@@ -3235,7 +3331,8 @@ pub fn run_in_dealer<'a>(
                 let _ = parts.set(connect(lend, network, key)?);
             }
             let p = parts.get().context("no keeper parts")?;
-            let k = Keeper::open(lend, &p.chain, &p.signer, p.state.clone())?;
+            let k = Keeper::open(lend, &p.chain, &p.signer, p.state.clone())?.sealed(p.sealed);
+            k.start();
             let _ = keeper.set(k);
             Ok(())
         })();

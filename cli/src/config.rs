@@ -2,7 +2,7 @@
 //! is ever printed.
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, process::Command, str::FromStr};
 
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use keeler_core::price::{parse_pyth_account, Price};
 use serde::Deserialize;
 use solana_address::Address;
@@ -10,14 +10,16 @@ use solana_keypair::Keypair;
 use spr_client::Rpc;
 
 /// Where a secret comes from. `file` is for local test keys only; `env`
-/// names an environment variable, for a container that has no Keychain.
-/// Mainnet takes only `keychain`.
+/// names an environment variable, for a container that has no Keychain;
+/// `sealed` is a keypair sealed in a dstack CVM ([`crate::seal`]), which
+/// only opens. Mainnet takes only `keychain`.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeySource {
     File(PathBuf),
     Keychain(String),
     Env(String),
+    Sealed(crate::seal::Sealed),
 }
 
 impl KeySource {
@@ -33,13 +35,20 @@ impl KeySource {
                 .to_owned(),
             KeySource::Keychain(name) => keychain_secret(name)?,
             KeySource::Env(name) => env_secret(name)?,
+            KeySource::Sealed(_) => {
+                bail!("a sealed key source holds a keypair; it cannot give an API or HTTP key")
+            }
         })
     }
 
     /// A Solana keypair JSON array.
     pub fn keypair(&self) -> Result<Keypair> {
-        let bytes: Vec<u8> = serde_json::from_str(&self.secret()?)
-            .map_err(|_| anyhow!("key is not a keypair JSON array"))?;
+        let text = match self {
+            KeySource::Sealed(sealed) => sealed.open()?,
+            other => other.secret()?,
+        };
+        let bytes: Vec<u8> =
+            serde_json::from_str(&text).map_err(|_| anyhow!("key is not a keypair JSON array"))?;
         Keypair::try_from(bytes.as_slice()).map_err(|_| anyhow!("key is not a valid keypair"))
     }
 }
@@ -423,7 +432,7 @@ fn read(path: &str) -> Result<String> {
 
 /// serde's messages can echo the offending value, which may be a secret, so
 /// only the error category and position are reported.
-fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|e| {
         anyhow!(
             "invalid config ({:?} error at line {} column {})",
@@ -658,6 +667,32 @@ mod tests {
         let err = format!("{:#}", src.keypair().err().unwrap());
         assert!(!err.contains("SECRET"), "{err}");
         std::env::remove_var("KEELER_TEST_ENV_KEY");
+    }
+
+    #[test]
+    fn a_sealed_source_gives_no_api_or_http_key() {
+        let sealed = r#"{"sealed":{"dstack":"/nowhere.sock","file":"/nowhere.sealed"}}"#;
+        let src: KeySource = serde_json::from_str(sealed).unwrap();
+        let e = format!("{:#}", src.secret().err().unwrap());
+        assert!(e.contains("cannot give an API or HTTP key"), "{e}");
+        let e = format!("{:#}", src.keypair().err().unwrap());
+        assert!(e.contains("read sealed key"), "{e}");
+        let helius = Network {
+            rpc_url: "https://devnet.helius-rpc.com".into(),
+            indexer_url: "https://devnet.helius-rpc.com/v1/spr".into(),
+            prover: serde_json::from_str(&format!(r#"{{"helius":{sealed}}}"#)).unwrap(),
+            priority_fee: 0,
+        };
+        helius.check().unwrap();
+        let e = format!("{:#}", helius.urls().err().unwrap());
+        assert!(e.contains("cannot give an API or HTTP key"), "{e}");
+        let cfg = DealerConfig::from_json(&dealer_json(&format!(
+            r#""quote_ttl_secs":30,"settle_margin_secs":5,
+            "http":{{"listen":"127.0.0.1:47500","key":{sealed}}}"#
+        )))
+        .unwrap();
+        let e = format!("{:#}", cfg.http.unwrap().key.secret().err().unwrap());
+        assert!(e.contains("cannot give an API or HTTP key"), "{e}");
     }
 
     #[test]

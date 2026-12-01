@@ -1,0 +1,16 @@
+{
+  "http": {
+    "listen": "0.0.0.0:47500",
+    "key": {
+      "env": "KEELER_HTTP_KEY"
+    },
+    "allow_remote": true
+  },
+  "dstack": "/var/run/dstack.sock",
+  "keepers": [
+    "/keys/primary.sealed",
+    "/keys/standby.sealed"
+  ],
+  "pool": "/keys/pool.sealed",
+  "admin": "/keys/admin.sealed"
+}

@@ -5,7 +5,7 @@
 # after any failure: the deploy resumes from its buffer and a finished one
 # sends nothing.
 #
-#   scripts/deploy-lend-devnet.sh [--estimate] [name]
+#   scripts/deploy-lend-devnet.sh [--estimate] [--enclave-keys <file>] [name]
 #
 # Keychain items (Solana keypair JSON arrays):
 #   keeler-devnet-deploy          must exist, funded: pays, upgrade authority, admin
@@ -15,6 +15,15 @@
 #                                 it; must be no keeper's key
 #   keeler-devnet-<name>-program, keeler-devnet-<name>-buffer
 # A real run creates the pool, program and buffer items if absent.
+#
+# --enclave-keys <file>: the keepers, the pool viewing key and the admin come
+# from <file>, the reply of `keeler enclave-keys`' /lend/enclave-keys
+# ({"keepers": ["<base58>", ...], "poolViewing": "04<64 hex>",
+# "admin": "<base58>"}; other fields are ignored), checked for shape before
+# anything is built. No keeper, standby or pool Keychain item is read or
+# created, keeler-devnet-dealer is not needed, and the first keeper need not
+# be the swap dealer. keeler-devnet-deploy stays the payer and the upgrade
+# authority only.
 # --estimate never creates one: with any of them missing it builds with
 # stand-in values in target/devnet-<name>/estimate/, prints the cost and
 # records nothing.
@@ -37,7 +46,14 @@
 set -euo pipefail
 
 estimate=false
-[[ ${1:-} == --estimate ]] && { estimate=true; shift; }
+enclave_keys=""
+while [[ ${1:-} == --* ]]; do
+    case $1 in
+        --estimate) estimate=true; shift ;;
+        --enclave-keys) enclave_keys=${2:?--enclave-keys needs a file}; shift 2 ;;
+        *) echo "unknown option $1" >&2; exit 1 ;;
+    esac
+done
 name=${1:-lend}
 [[ $name =~ ^[a-z0-9-]{1,32}$ ]] || { echo "deployment name '$name': lowercase letters, digits and -" >&2; exit 1; }
 
@@ -66,24 +82,57 @@ print("1" * (len(b) - len(b.lstrip(b"\0"))) + s)'
 }
 is_address() { [[ $1 =~ ^[1-9A-HJ-NP-Za-km-z]{32,44}$ ]]; }
 
+if [[ -n $enclave_keys ]]; then
+    enclave=$(python3 - "$enclave_keys" <<'EOF'
+import json, re, sys
+abc = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+def key32(v):
+    if not isinstance(v, str) or not re.fullmatch("[1-9A-HJ-NP-Za-km-z]{32,44}", v):
+        return False
+    n = 0
+    for c in v:
+        n = n * 58 + abc.index(c)
+    lead = len(v) - len(v.lstrip("1"))
+    return lead + (n.bit_length() + 7) // 8 == 32
+try:
+    d = json.load(open(sys.argv[1]))
+except (OSError, ValueError) as e:
+    sys.exit(f"{sys.argv[1]}: not a readable JSON file ({e.__class__.__name__})")
+if not isinstance(d, dict):
+    sys.exit(f"{sys.argv[1]}: not a JSON object")
+keepers, pool, admin = d.get("keepers"), d.get("poolViewing"), d.get("admin")
+if not isinstance(keepers, list) or not keepers or not all(key32(k) for k in keepers):
+    sys.exit(f"{sys.argv[1]}: keepers is not a list of base58 32-byte addresses")
+if not isinstance(pool, str) or not re.fullmatch("04[0-9a-f]{64}", pool):
+    sys.exit(f"{sys.argv[1]}: poolViewing is not 04 and 64 lowercase hex digits")
+if not key32(admin):
+    sys.exit(f"{sys.argv[1]}: admin is not a base58 32-byte address")
+if len(set(keepers + [admin])) != len(keepers) + 1:
+    sys.exit(f"{sys.argv[1]}: the keepers and the admin are not all different keys")
+print(",".join(keepers), pool, admin)
+EOF
+    ) || exit 1
+    read -r keepers pool_viewing admin <<<"$enclave"
+fi
+
 swap=$root/target/devnet/deploy-summary.json
 [[ -f $swap ]] || { echo "no $swap: the swap deploy (scripts/deploy-devnet.sh) gives the dealer and the mints" >&2; exit 1; }
 summary_field() { python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); print(eval(sys.argv[2], {}, {"s": s}))' "$swap" "$1"; }
 dealer=$(summary_field 's["dealer"]')
 collateral=$(summary_field '{m: a for m, a, _ in s["mints"]}["tSOL"]')
 debt=$(summary_field '{m: a for m, a, _ in s["mints"]}["tUSD"]')
-for item in deploy dealer; do
-    have "keeler-devnet-$item" || { echo "no Keychain item keeler-devnet-$item" >&2; exit 1; }
-done
-admin=$(address_of keeler-devnet-deploy)
-# The first keeper must be the key the dealer runs with, or its keeper
-# instructions fail on chain.
-[[ $(address_of keeler-devnet-dealer) == "$dealer" ]] || { echo "keeler-devnet-dealer is not the dealer $dealer in $swap" >&2; exit 1; }
-keepers=$dealer
-if have "keeler-devnet-$name-standby"; then
-    standby=$(address_of "keeler-devnet-$name-standby")
-    [[ $standby != "$dealer" ]] || { echo "keeler-devnet-$name-standby is the dealer's key" >&2; exit 1; }
-    keepers=$dealer,$standby
+have keeler-devnet-deploy || { echo "no Keychain item keeler-devnet-deploy" >&2; exit 1; }
+if [[ -z $enclave_keys ]]; then
+    have keeler-devnet-dealer || { echo "no Keychain item keeler-devnet-dealer" >&2; exit 1; }
+    admin=$(address_of keeler-devnet-deploy)
+    [[ $(address_of keeler-devnet-dealer) == "$dealer" ]] ||
+        { echo "keeler-devnet-dealer is not the dealer $dealer in $swap, whose key the first keeper must be" >&2; exit 1; }
+    keepers=$dealer
+    if have "keeler-devnet-$name-standby"; then
+        standby=$(address_of "keeler-devnet-$name-standby")
+        [[ $standby != "$dealer" ]] || { echo "keeler-devnet-$name-standby is the dealer's key" >&2; exit 1; }
+        keepers=$dealer,$standby
+    fi
 fi
 
 # shellcheck source=/dev/null
@@ -95,7 +144,9 @@ keeler=$tool_target/release/keeler
 CARGO_TARGET_DIR=$tool_target cargo build --release --quiet --manifest-path "$root/Cargo.toml" -p keeler --bin keeler --example deploy
 
 missing=()
-for item in pool program buffer; do
+items=(pool program buffer)
+[[ -z $enclave_keys ]] || items=(program buffer)
+for item in "${items[@]}"; do
     have "keeler-devnet-$name-$item" || missing+=("keeler-devnet-$name-$item")
 done
 if $estimate && ((${#missing[@]})); then
@@ -135,12 +186,12 @@ for item in ${missing[@]+"${missing[@]}"}; do
     echo "created Keychain item $item" >&2
 done
 program_id=$(address_of "keeler-devnet-$name-program")
-pool=$(address_of "keeler-devnet-$name-pool")
+[[ -n $enclave_keys ]] || pool=$(address_of "keeler-devnet-$name-pool")
 # Whoever holds the pool key reads every amount; it is a key of its own so
 # that a keeper can be removed without handing it the next pool key.
-[[ ,$keepers, != *",$pool,"* ]] || { echo "keeler-devnet-$name-pool is a keeper's key; it must be its own" >&2; exit 1; }
-[[ $pool != "$admin" ]] || { echo "keeler-devnet-$name-pool is the deploy key" >&2; exit 1; }
-pool_viewing=$("$keeler" deploy viewing-key "keeler-devnet-$name-pool")
+[[ -n $enclave_keys || ,$keepers, != *",$pool,"* ]] || { echo "keeler-devnet-$name-pool is a keeper's key; it must be its own" >&2; exit 1; }
+[[ -n $enclave_keys || $pool != "$admin" ]] || { echo "keeler-devnet-$name-pool is the deploy key" >&2; exit 1; }
+[[ -n $enclave_keys ]] || pool_viewing=$("$keeler" deploy viewing-key "keeler-devnet-$name-pool")
 [[ $pool_viewing =~ ^04[0-9a-f]{64}$ ]] || { echo "no viewing key for keeler-devnet-$name-pool" >&2; exit 1; }
 for a in "$program_id" "$admin" "$collateral" "$debt" ${keepers//,/ }; do
     is_address "$a" || { echo "'$a' is not a base58 address" >&2; exit 1; }
@@ -260,6 +311,6 @@ print(f"  VITE_ASSETS='{assets}'")
 print("Worker:")
 print(f"  NETWORK=devnet")
 print(f"  LEND_PROGRAM_ID={p['program_id']}")
-print(f"  LEND_KEEPERS='{listed}'   (each keeper's tunnel URL; scripts/run-dealer.sh publishes them)")
+print(f"  LEND_KEEPERS='{listed}'   (each keeper's URL; scripts/run-dealer.sh, or on Phala scripts/deploy-phala.sh --publish, writes them)")
 print("  LEND_POOLS, LEND_VAULTS: as compiled into the program (worker/README.md)")
 EOF
