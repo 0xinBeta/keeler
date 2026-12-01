@@ -2917,33 +2917,36 @@ fn without_the_setting_the_attestation_route_is_not_there() {
 }
 
 #[test]
-fn a_sealed_keeper_shields_its_own_debt_token_once_a_minute() {
+fn a_sealed_keeper_shields_its_own_debt_token_once_a_minute_from_the_smallest_supply() {
     let s = Setup::new("shield", "");
     let shielded = || s.fake.w().shielded.clone();
     {
         let k = s.keeper();
-        s.fake.w().public = 500;
+        s.fake.w().public = 5 * USD;
         k.step().unwrap();
         s.fake.advance(FUNDS_CHECK_SECS);
         k.step().unwrap();
         assert!(shielded().is_empty(), "a keeper whose key is not sealed");
     }
+    let floor = keeler_lend::circuits::TUSD_MIN_SUPPLY;
+    s.fake.w().public = floor - 1;
     let k = s.keeper().sealed(true);
     k.step().unwrap();
-    assert_eq!(shielded(), vec![500]);
-    let w = s.fake.w();
-    assert_eq!((w.public, w.held), (0, 500));
-    drop(w);
-    s.fake.w().public = 70;
-    s.fake.advance(FUNDS_CHECK_SECS - 1);
-    k.step().unwrap();
-    assert_eq!(shielded(), vec![500]);
-    s.fake.advance(1);
-    k.step().unwrap();
-    assert_eq!(shielded(), vec![500, 70]);
+    assert!(shielded().is_empty(), "under the smallest supply");
+    s.fake.w().public = floor;
     s.fake.advance(FUNDS_CHECK_SECS);
     k.step().unwrap();
-    assert_eq!(shielded(), vec![500, 70], "nothing to shield");
+    assert_eq!(shielded(), vec![floor]);
+    let w = s.fake.w();
+    assert_eq!((w.public, w.held), (0, floor));
+    drop(w);
+    s.fake.w().public = 3 * USD;
+    s.fake.advance(FUNDS_CHECK_SECS - 1);
+    k.step().unwrap();
+    assert_eq!(shielded(), vec![floor]);
+    s.fake.advance(1);
+    k.step().unwrap();
+    assert_eq!(shielded(), vec![floor, 3 * USD]);
 }
 
 #[test]

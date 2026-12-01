@@ -26,7 +26,7 @@ use solana_signer::Signer;
 use crate::{
     attest::{agent, agent_request, AGENT_DEADLINE},
     config::{Http, KeySource},
-    lend_auth::{hex_bytes, to_hex},
+    lend_auth::hex_bytes,
 };
 
 const MAGIC: &[u8; 8] = b"KEELSEAL";
@@ -168,7 +168,16 @@ impl Sealed {
         let s = sealing_key(&self.dstack, None)?;
         let made = Keypair::new_from_array(crate::keeper::random()?);
         let sealed = seal(&s, file, &serde_json::to_vec(made.to_bytes().as_slice())?)?;
-        let tmp = dir.join(format!(".{}.tmp", to_hex(&crate::keeper::random::<8>()?)));
+        let name = file
+            .file_name()
+            .with_context(|| format!("{} has no file name", file.display()))?;
+        let tmp = dir.join(format!(".{}.sealing", name.to_string_lossy()));
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(anyhow::Error::new(e).context(format!("remove {}", tmp.display())))
+            }
+            _ => {}
+        }
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -185,13 +194,18 @@ impl Sealed {
         }
         std::fs::File::open(dir)?.sync_all()?;
         std::fs::remove_file(&tmp)?;
-        let back = KeySource::Sealed(self.clone()).keypair()?;
-        ensure!(
-            back.pubkey() == made.pubkey(),
-            "{} reads back as another key",
-            file.display()
-        );
-        Ok(back)
+        let back = KeySource::Sealed(self.clone()).keypair().and_then(|back| {
+            ensure!(
+                back.pubkey() == made.pubkey(),
+                "{} reads back as another key",
+                file.display()
+            );
+            Ok(back)
+        });
+        if back.is_err() {
+            std::fs::remove_file(file)?;
+        }
+        back
     }
 }
 
@@ -218,12 +232,15 @@ impl EnclaveKeys {
 }
 
 fn open_or_create(s: &Sealed) -> Result<Keypair> {
+    let name = s.file.file_name().unwrap_or_default().to_string_lossy();
     if s.file
         .try_exists()
         .with_context(|| format!("look for {}", s.file.display()))?
     {
+        log!("enclave-keys: opened {name}");
         KeySource::Sealed(s.clone()).keypair()
     } else {
+        log!("enclave-keys: making {name}");
         s.create()
     }
 }
@@ -306,6 +323,7 @@ mod tests {
 
     use super::*;
     use crate::keeper::LendRoutes;
+    use crate::lend_auth::to_hex;
 
     struct Agent {
         socket: PathBuf,
@@ -341,6 +359,10 @@ mod tests {
     }
 
     fn stub(name: &str, seed: u8) -> Agent {
+        stub_reopening(name, seed, seed)
+    }
+
+    fn stub_reopening(name: &str, seed: u8, reopen_seed: u8) -> Agent {
         let socket =
             std::env::temp_dir().join(format!("keeler-seal-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&socket);
@@ -352,6 +374,11 @@ mod tests {
             for s in listener.incoming() {
                 let mut s = s.unwrap();
                 let ask: Value = serde_json::from_slice(&read_body(&mut s)).unwrap();
+                let seed = if ask.get("root_epoch").is_some() {
+                    reopen_seed
+                } else {
+                    seed
+                };
                 let (b_root, b_app) = *boot.lock().unwrap();
                 let root = ask["root_epoch"].as_u64().map_or(b_root, |e| e as u32);
                 let app = ask["app_epoch"].as_u64().map_or(b_app, |e| e as u32);
@@ -495,6 +522,24 @@ mod tests {
         assert_eq!(std::fs::read(&s.file).unwrap(), before);
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         assert_eq!(open_or_create(&s).unwrap().pubkey(), first.pubkey());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_failed_read_back_leaves_no_file_and_a_stale_temporary_file_is_replaced() {
+        let d = dir("readback");
+        let s = sealed(&stub_reopening("readback", 7, 8), &d.join("admin.sealed"));
+        assert!(s.create().is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let s = sealed(&stub("stale", 7), &s.file);
+        std::fs::write(d.join(".admin.sealed.sealing"), b"half written").unwrap();
+        let made = s.create().unwrap();
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["admin.sealed"]);
+        assert_eq!(open_or_create(&s).unwrap().pubkey(), made.pubkey());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
