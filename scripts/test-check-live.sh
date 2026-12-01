@@ -60,7 +60,7 @@ class Stub(BaseHTTPRequestHandler):
                 return self.send(502, {"error": "The lending keeper could not do this right now."})
             if case == "timeout":
                 time.sleep(3)
-            at = now - now % 600 - (1300 if case == "stale" else 0) + (600 if case == "ahead" else 0)
+            at = now - now % 600 - (1300 if case == "stale" else 0) + (1200 if case == "ahead" else 0)
             return self.send(200, {"pools": [] if case == "nopools" else [{
                 "mint": params["debt_mint"], "at": at, "size": "5400000000", "utilisationBps": 270,
                 "supplyRateBps": 10, "borrowRateBps": 400, "surplus": "0", "badDebt": "0",

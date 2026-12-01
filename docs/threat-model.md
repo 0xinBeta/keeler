@@ -255,34 +255,45 @@ after it. References are at the end of the section.
 
 ### Common to both platforms [proposal]
 
-- A keeper route, `/lend/attestation?nonce=<32 bytes hex>`, answers `platform` (`dstack-tdx` or
-  `aws-nitro`), `request_key`, `reply_key`, `evidence` and a keeper signature. The request key
-  (X25519; the page encrypts every keeper request to it) and the reply key (Ed25519; it signs
-  every keeper reply) are drawn at boot, held in memory only, never derived from a platform key
-  and never sealed. They are not pinned: the page attests again when a request fails to decrypt,
-  as Helius' clients do after `tee_decryption_failed`.
-- So a request can be read only by the instance whose evidence carried the request key. A key
-  derived from the dstack app key would be held by every compose approved under the app (Helius'
-  contract says so of its own derived key) and by whoever holds the KMS root.
-- One 64-byte binding, carried by both platforms:
+- A keeper route, `/lend/attestation?nonce=<32 bytes, 64 lowercase hex>`, comes in two versions.
+  Version 1 is the one `cli/src/attest.rs` builds, for `dstack-tdx` only; the Worker serves it as
+  `/api/lend/attestation?keeper=<address>&nonce=<64 hex>` from the keeper named, with no failover.
+  It answers `platform`, `keeper`, `quote`, `eventLog`, `vmConfig`, `appCompose` and a keeper
+  signature (`docs/lend-api.md`). It carries no request or reply key: nothing would use them
+  before requests are encrypted.
+- Version 2, with request encryption [proposal], adds `request_key` and `reply_key`, and
+  `aws-nitro` evidence. The request key (X25519; the page encrypts every keeper request to it)
+  and the reply key (Ed25519; it signs every keeper reply) are drawn at boot, held in memory only,
+  never derived from a platform key and never sealed. They are not pinned: the page attests again
+  when a request fails to decrypt, as Helius' clients do after `tee_decryption_failed`.
+- So with version 2 a request can be read only by the instance whose evidence carried the request
+  key. A key derived from the dstack app key would be held by every compose approved under the
+  app (Helius' contract says so of its own derived key) and by whoever holds the KMS root.
+- One 64-byte binding, carried by both platforms. Version 1, as built:
 
   ```
   binding = SHA-512("keeler-keeper-attest-v1" ‖ nonce ‖ program id ‖ keeper address ‖
-                    pool viewing key ‖ request key ‖ reply key)
+                    pool viewing key)
   ```
 
-  The fields have fixed lengths: the 23-byte ASCII tag, then 32, 32, 32, 33 (the pool viewing key
-  as the program pins it), 32 and 32 bytes, 216 in all. On TDX the binding is the quote's
-  `report_data`. On Nitro it is `user_data`, with `nonce` set to the caller's nonce and
-  `public_key` to the request key. Caller-chosen bytes never go into either field.
+  The fields have fixed lengths: the 23-byte ASCII tag, then 32, 32, 32 and 33 bytes (the pool
+  viewing key as the program pins it), 152 in all. Version 2 [proposal] hashes the tag
+  `"keeler-keeper-attest-v2"` and the same fields followed by the request key and the reply key,
+  32 bytes each, 216 in all. On TDX the binding is the quote's `report_data`. On Nitro
+  [proposal] it is `user_data`, with `nonce` set to the caller's nonce and `public_key` to the
+  request key. Caller-chosen bytes never go into either field.
 - The keeper key signs `"keeler-keeper-attest-sig-v1" ‖ binding`, domain-prefixed as tickets are
   (`keeler-lend-ticket-v1`, `cli/src/lend_auth.rs`). It shows that the holder of a compiled keeper
   key endorsed this evidence, not that the key exists only inside the enclave.
 - The check: the platform's evidence checks (below), the binding recomputed from the caller's
-  nonce and the compiled program id, `KEEPERS` and `POOL_VIEWING`, the keeper signature against
-  `KEEPERS`, and the measurements against values compiled into the site, as the keeper set and
-  pool key are today. Lending stays hidden when it fails, as it does today for an unknown keeper.
-- What the check binds: a request encrypted to the request key can be read only by the attested
+  nonce and the compiled program id, `KEEPERS` and `POOL_VIEWING`, the `keeper` field against the
+  keeper asked, the keeper signature against `KEEPERS`, and the measurements against the values
+  pinned in this repository, `deploy/phala/attestation.json` (committed with the Phala deployment
+  change, not yet), where dstack's verifier derives
+  them (below). `keeler attest-check <site url> <deploy/phala directory>` makes this check for
+  version 1. The same check in the page, with lending hidden when it fails as it is today for an
+  unknown keeper, is a proposal that comes with version 2.
+- What the version 2 check binds [proposal]: a request encrypted to the request key can be read only by the attested
   instance, and a reply signed by the reply key came from it, so where TLS ends (the Cloudflare
   Worker for the page, Phala's gateway on dstack) does not decide who reads a request. Page
   JavaScript cannot see its TLS peer's key, so the page binds no TLS channel and relies on these
@@ -291,8 +302,9 @@ after it. References are at the end of the section.
 - The page attests each keeper and encrypts to the one it addresses, so failover
   (`docs/mainnet-runbook.md`, section 10) is a retry by the page, not a forward by the Worker.
 - What it cannot bind: the page is served by the operator, and a different page could skip the
-  check ("The Worker operator" above). A standalone `keeler attest-check`, run by the user, makes
-  the same check without depending on the page.
+  check ("The Worker operator" above). `keeler attest-check`, run by the user, makes the check
+  without depending on the page. It asks through the site, so the Worker chooses which backend
+  answers; the instance that attested need not be the one that answers other lending requests.
 
 ### Keys made inside the enclave [proposal]
 
@@ -349,37 +361,55 @@ after it. References are at the end of the section.
 ### Phala dstack: the plan [proposal]
 
 - The keeper runs as a container pinned by digest in a dstack CVM (dstack facts here are from
-  commit `63dde6a`). MRTD measures the virtual firmware; RTMR0 the virtual hardware (vCPUs,
-  memory, devices); RTMR1 the kernel; RTMR2 the kernel command line, with the root file system
-  hash, and the initrd; RTMR3 the runtime events, among them `app-id`, `compose-hash`,
-  `instance-id`, `os-image-hash` and `key-provider`. `dstack-mr measure` computes MRTD and RTMR0
-  to RTMR2 from the OS image for the chosen vCPUs and memory. The site pins those, the `app-id`,
-  `compose-hash` and `os-image-hash` events and the `key-provider` id. dstack's
-  `make os-repro-check` builds the OS twice and compares the archives, which is dstack's own check,
-  not an independent rebuild; the keeper image's reproducibility is ours to show, as on Nitro.
-- `compose-hash` is the hash of the `app-compose.json` file. The environment is not measured and
-  the host can replace it, so every setting the keeper relies on is in the compose.
+  commit `63dde6a`, except those for the attestation route and `keeler attest-check`, which are
+  from commit `350a0a7`, the 0.6.5 release). MRTD measures the virtual firmware; RTMR0 the
+  virtual hardware (vCPUs, memory, devices); RTMR1 the kernel; RTMR2 the kernel command line, with
+  the root file system hash, and the initrd; RTMR3 the runtime events, among them `app-id`,
+  `compose-hash`, `instance-id`, `os-image-hash` and `key-provider`. `dstack-mr measure` computes
+  MRTD and RTMR0 to RTMR2 from the OS image for the chosen vCPUs and memory. They depend on the
+  VM's shape as well as the image, so they are not trusted from a first quote: dstack's verifier
+  (`dstack/verifier/README.md`) derives them from the image it downloads by `os_image_hash` and
+  the quote's `vm_config`, and compares them with the quote. The repository pins MRTD, RTMR0 to
+  RTMR2, the `app-id`, `os-image-hash`, `key-provider` and `storage-encrypted` events and the
+  accepted TCB statuses in `deploy/phala/attestation.json`, which comes with the Phala deployment
+  change and is not committed yet; `keeler attest-check` refuses to run without it and compares the
+  quote with that file. The `key-provider` pin records which key manager released the keys,
+  Phala's own today; it protects nothing. dstack's `make os-repro-check` builds the OS twice and
+  compares the archives, which is dstack's own check, not an independent rebuild; the keeper
+  image's reproducibility is ours to show, as on Nitro.
+- `compose-hash` is the SHA-256 of the `app-compose.json` text. The repository commits that text,
+  `deploy/phala/app-compose.json` (with the Phala deployment change, not yet committed), byte for
+  byte, rather than a hash of it: it holds the
+  pre-launch script, which runs as root with the guest agent's socket and the decrypted
+  environment, and a reader should read it. The check requires the reply's `appCompose` to equal
+  that file, its SHA-256 to equal the `compose-hash` event, and its `docker_compose_file` to equal
+  `deploy/phala/docker-compose.yml`. The environment is not measured and the host can replace it,
+  so every setting the keeper relies on is in the compose.
 - RTMR3 replay, in the V1 digest format, the one Helius' verifier accepts:
   `digest = SHA-384(le32(0x08000001) ‖ ":" ‖ name ‖ ":" ‖ payload)`, then
   `rtmr3 = SHA-384(rtmr3 ‖ digest)` from 48 zero bytes. V2 hashes canonical JSON and is opt-in
   (`event_log_version: 2`). For V2 the dstack text says privileged code in the CVM can append
   measured events after boot, so a policy takes each trusted event from before `system-ready`
-  and refuses duplicate names. The check would apply that rule to V1 too, and refuse a V1 event
-  name that contains ":" and any event type other than 0x08000001, as dstack's own validation and
-  Helius' contract do.
+  and refuses duplicate names. `keeler attest-check` applies that rule to V1: it replays the
+  RTMR3 entries and requires the quote's RTMR3, refuses any entry after `system-ready` or a log
+  without it, requires each pinned event exactly once with the pinned payload, and refuses an
+  event name that contains ":", any event type other than 0x08000001 and a stated digest that
+  differs from the recomputed one, as dstack's own validation and Helius' contract do. It refuses
+  a V2 entry by name, so a change of format shows.
 - Debug. Nothing is zeroed: the debug bit is in the TD attributes of the signed quote.
   `dcap-qvl` 0.6.6, the version in `web/pnpm-lock.yaml` through the Rings SDK, refuses it unless
-  the caller sets `allowDebug`, as dstack's own quote check does; the page never sets it. A
+  the caller sets `allowDebug`, as dstack's own quote check does; the page never sets it. The
+  Rust `dcap-qvl` 0.7.1 that `keeler attest-check` uses refuses it in `verify`. A
   development OS image (`"is_dev": true` in its metadata; Phala's November report says it includes
   SSH) is never pinned. The compose sets `public_logs` to false: dstack documents container logs
   as public by default.
 - Verification. `dcap-qvl` checks the quote against Intel's root CA with the collateral at the
-  page's clock. It refuses TCB info or a QE identity past its `nextUpdate` and a `Revoked` TCB,
-  and returns the other statuses (`OutOfDate` among them), so the site pins the statuses it
-  accepts. The keeper relays the Intel-signed collateral, as Helius' prover does; Helius' README
-  states the cost: a newly revoked TCB shows only after the prover refreshes its collateral. Here
-  the bound is the relayed collateral's `nextUpdate`. `dcap-qvl` fetches from Phala's PCCS by
-  default and also defines Intel's PCS, which the keeper would use.
+  checker's clock. It refuses TCB info or a QE identity past its `nextUpdate` and a `Revoked` TCB,
+  and returns the other statuses (`OutOfDate` among them), so the statuses accepted are pinned in
+  `deploy/phala/attestation.json` (`tcb_status`). The checker fetches the collateral itself, from
+  Intel's PCS; `dcap-qvl` fetches from Phala's PCCS by default. The keeper does not relay it, as
+  Helius' prover does; Helius' README states the cost of relaying: a newly revoked TCB shows only
+  after the prover refreshes its collateral.
 - Keys. Every app key derives from the KMS root, the app id and the app epoch; the disk key adds
   the instance id. The compose hash and the OS image are checked before release but are not
   inputs, so any compose approved under the app id receives the same keys. Only the on-chain KMS
@@ -407,8 +437,10 @@ after it. References are at the end of the section.
   governance surface beside the Solana upgrade multisig. The claim is that operators cannot
   obtain the keys without a public transaction, not that they cannot read amounts: account views
   cross the Worker in clear (W-3), and the operator serves the page.
-- The check above reads no chain, so nothing in it sees those transactions. `keeler attest-check`
-  would also read the DstackApp at the pinned `app-id`: its owner, that upgrades are disabled,
+- The check above reads no chain, so nothing in it sees those transactions. While the deployment
+  is on Phala's own key manager there is no DstackApp contract, and `keeler attest-check` reads
+  none. On the on-chain KMS it would also read the DstackApp at the pinned `app-id`: its owner,
+  that upgrades are disabled,
   the flags, and the whole event history of compose hashes and devices in every epoch row. A
   hash that was added and later removed still received the keys.
 - Key loss and root rotation. A new root or app epoch gives a new `getKey` key, so the sealed keys
@@ -505,7 +537,7 @@ after it. References are at the end of the section.
   or, on Nitro, withhold the vsock proxy. On dstack the DstackKms owner can also stop key release
   at the next boot by removing the OS image. The pool still halts; the trust statement stays.
 - **The operator chooses the image and the release policy.** Users compare measurements with
-  values the site compiles in, and the site is served by the same operator; independent parties
+  values pinned in this repository, which the same operator commits; independent parties
   who rebuild the tag and publish the measurements are the check on that. On Nitro the key policy
   and CloudTrail are inside the operator's AWS account and not publicly readable, so "only the
   published image can decrypt the keys" is the operator's statement, not something a user can
@@ -544,6 +576,15 @@ https://github.com/Dstack-TEE/dstack/blob/63dde6a76e5c59402ab7ae3c26519ed1d10cbe
 - `dstack/cc-eventlog/src/runtime_events.rs` (V1 and V2 digests);
   `dstack/dstack-attest/src/attestation.rs` (debug check);
   `dstack/dstack-util/src/system_setup.rs` (the RTMR3 events, `aes-xts-plain64`).
+
+For the attestation route and `keeler attest-check`, dstack files are under
+https://github.com/Dstack-TEE/dstack/blob/350a0a73ffdb6041bda69118f13d81591870b565/ (the 0.6.5
+release):
+
+- `sdk/curl/api.md`, `docs/guest-api-v0.md`, `dstack/guest-agent/src/rpc_service.rs` (the guest
+  agent's `GetQuote` and `Info`); `os/common/rootfs/dstack-guest-agent.socket` (the socket's
+  mode); `dstack/dstack-util/src/system_setup.rs` (the RTMR3 events this release emits);
+  `dstack/verifier/README.md` (the verifier that derives MRTD and RTMR0 to RTMR2).
 
 Helius: `WIRE_CONTRACT.md` and `README.md` under
 https://github.com/helius-labs/privacy-rings/blob/5571dc0e1031bea5c77496584a6e1d970fbbd3fe/prover/tee/.

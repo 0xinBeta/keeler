@@ -39,6 +39,8 @@ export interface Env {
   LEND_TICKET_LIMIT?: RateLimit;
   LEND_TICKET_GLOBAL_LIMIT?: RateLimit;
   LEND_BUILD_LIMIT?: RateLimit;
+  LEND_ATTEST_LIMIT?: RateLimit;
+  LEND_ATTEST_GLOBAL_LIMIT?: RateLimit;
   LEND_KEEPER_URL?: string;
   LEND_KEEPERS?: unknown;
   LEND_PAUSED?: string;
@@ -62,6 +64,8 @@ const LEND_BODY_CAP = 16 * 1024;
 const LEND_TIMEOUT_MS = 10000;
 // A build makes two proofs.
 const LEND_BUILD_TIMEOUT_MS = 30000;
+const LEND_ATTEST_CAP = 160 * 1024;
+const LEND_ATTEST_TIMEOUT_MS = 30000;
 const U64_MAX = (1n << 64n) - 1n;
 const BASE58 = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -146,6 +150,7 @@ async function api(request: Request, env: Env, url: URL, path: string): Promise<
         if (env.PAUSED === "1") throw new Fail(503, "Swaps are paused.");
         return only(request, "POST") ?? (await limit(env, "FAUCET_LIMIT", request), await faucet(request, env));
       }
+      if (path === "/api/lend/attestation") return await attestation(request, env, url);
       if (path.startsWith("/api/lend/")) return await lend(request, env, url, path);
       if (path.startsWith("/v1/spr/")) return await spr(request, env, url);
       throw new Fail(404, "Not found.");
@@ -171,7 +176,8 @@ export function clientKey(ip: string | null): string {
 }
 
 type LimitName = "RPC_LIMIT" | "RPC_GLOBAL_LIMIT" | "SPR_LIMIT" | "SPR_GLOBAL_LIMIT" | "PROVE_LIMIT" | "PROVE_GLOBAL_LIMIT" | "QUOTE_LIMIT" | "FAUCET_LIMIT"
-  | "LEND_READ_LIMIT" | "LEND_READ_GLOBAL_LIMIT" | "LEND_TICKET_LIMIT" | "LEND_TICKET_GLOBAL_LIMIT" | "LEND_BUILD_LIMIT";
+  | "LEND_READ_LIMIT" | "LEND_READ_GLOBAL_LIMIT" | "LEND_TICKET_LIMIT" | "LEND_TICKET_GLOBAL_LIMIT" | "LEND_BUILD_LIMIT"
+  | "LEND_ATTEST_LIMIT" | "LEND_ATTEST_GLOBAL_LIMIT";
 
 /**
  * Charges `times` units to a limiter, keyed per client unless `global`. A missing binding is no
@@ -255,6 +261,8 @@ const uint: Check = (v) => Number.isSafeInteger(v) && (v as number) >= 0;
 const bps: Check = (v) => uint(v) && (v as number) <= 10_000;
 const hex = (n: number): Check => (v) => typeof v === "string" && new RegExp(`^[0-9a-f]{${n}}$`).test(v);
 const base64 = (max: number): Check => (v) => typeof v === "string" && v.length > 0 && v.length <= max && v.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(v);
+const hexUpTo = (max: number): Check => (v) => typeof v === "string" && v.length <= max && /^([0-9a-f]{2})+$/.test(v);
+const text = (max: number): Check => (v) => typeof v === "string" && v.length > 0 && v.length <= max;
 const oneOf = (...values: string[]): Check => (v) => typeof v === "string" && values.includes(v);
 const list = (item: Check, min: number, max: number): Check => (v) => Array.isArray(v) && v.length >= min && v.length <= max && v.every(item);
 const object = (spec: Spec): Check => (v) => shaped(v, spec) !== null;
@@ -992,4 +1000,41 @@ async function lend(request: Request, env: Env, url: URL, path: string): Promise
     throw new Fail(502, "The lending keeper could not do this right now.");
   }
   throw failure;
+}
+
+const ATTESTATION_REPLY: Spec = {
+  platform: [oneOf("dstack-tdx"), true], keeper: [address, true], quote: [hexUpTo(16 * 1024), true], eventLog: [text(96 * 1024), true],
+  vmConfig: [text(4 * 1024), true], appCompose: [text(32 * 1024), true], signature: [hex(128), true],
+};
+
+async function attestation(request: Request, env: Env, url: URL): Promise<Response> {
+  if (lendConfig(env) === undefined) throw new Fail(404, "Not found.");
+  const wrong = only(request, "GET");
+  if (wrong) return wrong;
+  await limit(env, "LEND_ATTEST_LIMIT", request);
+  const q = url.searchParams;
+  const asked = q.get("keeper");
+  const nonce = q.get("nonce");
+  if ([...q.keys()].sort().join() !== "keeper,nonce" || !isAddress(asked) || !hex(64)(nonce)) {
+    throw new Fail(400, "/lend/attestation takes keeper (a base58 address) and nonce (64 lowercase hex characters).");
+  }
+  const k = keepers(env).find((x) => x.pubkey === asked);
+  if (k === undefined) throw new Fail(404, "No lending keeper has this address.");
+  await limit(env, "LEND_ATTEST_GLOBAL_LIMIT", request, 1, true);
+  const response = await askDealer(k.url, `/lend/attestation?nonce=${nonce}`, dealerKey(env), undefined, LEND_ATTEST_TIMEOUT_MS);
+  if (response === null) throw new Fail(502, "The lending keeper did not answer.");
+  let reply: unknown = null;
+  try {
+    const bytes = await readCapped(response.body, LEND_ATTEST_CAP);
+    reply = bytes && JSON.parse(new TextDecoder().decode(bytes));
+  } catch {}
+  if (response.ok) {
+    const clean = shaped(reply, ATTESTATION_REPLY);
+    if (clean !== null && clean.keeper === asked) return json(clean);
+    throw new Fail(502, "The lending keeper sent a malformed reply.");
+  }
+  const error = (reply as { error?: unknown } | null)?.error;
+  if (typeof error === "string" && [400, 404, 503].includes(response.status)) return json({ error: error.slice(0, 200) }, response.status);
+  if (response.status === 503 && typeof (reply as { starting?: unknown } | null)?.starting === "string") throw new Fail(503, LEND_STARTING_TEXT);
+  throw new Fail(502, "The lending keeper could not do this right now.");
 }

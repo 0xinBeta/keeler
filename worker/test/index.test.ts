@@ -977,6 +977,132 @@ describe("/api/lend/*", () => {
     expect(body.error).toMatch(/paused/);
   });
 
+  describe("/api/lend/attestation", () => {
+    const NONCE = "5a".repeat(32);
+    const ATTEST = {
+      platform: "dstack-tdx", keeper: K2, quote: "04".repeat(5000), eventLog: '[{"imr":3}]', vmConfig: '{"cpu_count":2}', appCompose: '{"docker_compose_file":"services: {}"}', signature: SIG,
+    };
+    const attestEnv = (over: Partial<Env> = {}) => lendEnv({ LEND_ATTEST_LIMIT: allow, LEND_ATTEST_GLOBAL_LIMIT: allow, ...over });
+    const ask = (keeper: string = K2, nonce: string = NONCE) => req(`/api/lend/attestation?keeper=${keeper}&nonce=${nonce}`);
+
+    it("asks only the named keeper, with the key and the nonce, and returns the checked reply", async () => {
+      mockFetch(() => Response.json(ATTEST));
+      const timeouts = vi.spyOn(AbortSignal, "timeout");
+      const { res, body } = await call(ask(), attestEnv());
+      expect(res.status).toBe(200);
+      expect(body).toEqual(ATTEST);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(calls.map((c) => [c.init.method, c.url])).toEqual([["GET", `https://k2.example/lend/attestation?nonce=${NONCE}`]]);
+      expect((calls[0]!.init.headers as Record<string, string>)["x-keeler-key"]).toBe(DKEY);
+      expect(calls[0]!.init.body).toBeUndefined();
+      expect(timeouts.mock.calls.map(([ms]) => ms)).toEqual([30000]);
+      mockFetch(() => Response.json({ ...ATTEST, keeper: K1 }));
+      expect((await call(ask(K1), attestEnv())).res.status).toBe(200);
+      expect(calls.map((c) => new URL(c.url).host)).toEqual(["k1.example"]);
+    });
+
+    it("refuses malformed parameters and an unknown keeper without asking any keeper", async () => {
+      mockFetch(() => Response.json(ATTEST));
+      const e = attestEnv();
+      for (const path of [
+        "/api/lend/attestation",
+        `/api/lend/attestation?keeper=${K2}`,
+        `/api/lend/attestation?nonce=${NONCE}`,
+        `/api/lend/attestation?keeper=${K2}&nonce=${NONCE}&x=1`,
+        `/api/lend/attestation?keeper=${K2}&keeper=${K1}&nonce=${NONCE}`,
+        `/api/lend/attestation?keeper=${K2}&nonce=${NONCE}&nonce=${NONCE}`,
+        `/api/lend/attestation?keeper=nope&nonce=${NONCE}`,
+        `/api/lend/attestation?keeper=${K2}&nonce=${NONCE.toUpperCase()}`,
+        `/api/lend/attestation?keeper=${K2}&nonce=${NONCE.slice(2)}`,
+        `/api/lend/attestation?keeper=${K2}&nonce=${NONCE}00`,
+        `/api/lend/attestation?keeper=${K2}&nonce=${"zz".repeat(32)}`,
+      ]) {
+        const { res, body } = await call(req(path), e);
+        expect(res.status, path).toBe(400);
+        expect(body.error).toBeTypeOf("string");
+      }
+      expect((await call(ask(TRADER), e)).res.status).toBe(404);
+      expect((await call(req(`/api/lend/attestation?keeper=${K2}&nonce=${NONCE}`, { method: "POST" }), e)).res.status).toBe(405);
+      expect((await call(ask(), env({ LEND_ATTEST_LIMIT: allow, LEND_ATTEST_GLOBAL_LIMIT: allow }))).res.status).toBe(404);
+      expect(calls).toHaveLength(0);
+    });
+
+    it("refuses a reply that is malformed, oversized or names another keeper, and never fails over", async () => {
+      const cases: Response[] = [
+        Response.json({ ...ATTEST, keeper: K1 }),
+        Response.json({ ...ATTEST, keeper: undefined }),
+        Response.json({ ...ATTEST, platform: "nitro" }),
+        Response.json({ ...ATTEST, quote: "04".repeat(8193) }),
+        Response.json({ ...ATTEST, quote: "0" }),
+        Response.json({ ...ATTEST, quote: "AB" }),
+        Response.json({ ...ATTEST, eventLog: "x".repeat(96 * 1024 + 1) }),
+        Response.json({ ...ATTEST, appCompose: "x".repeat(32 * 1024 + 1) }),
+        Response.json({ ...ATTEST, vmConfig: "x".repeat(4 * 1024 + 1) }),
+        Response.json({ ...ATTEST, vmConfig: "" }),
+        Response.json({ ...ATTEST, signature: "ab" }),
+        Response.json({ ...ATTEST, extra: 1 }),
+        new Response(JSON.stringify(ATTEST) + " ".repeat(160 * 1024)),
+        new Response("not json"),
+      ];
+      for (const reply of cases) {
+        mockFetch(() => reply);
+        const { res, body } = await call(ask(), attestEnv());
+        expect(res.status).toBe(502);
+        expect(body.error).toBeTypeOf("string");
+        expect(calls).toHaveLength(1);
+      }
+      mockFetch(() => Response.json({ ...ATTEST, eventLog: "x".repeat(96 * 1024), appCompose: "x".repeat(32 * 1024), vmConfig: "x".repeat(4 * 1024), quote: "04".repeat(8192) }));
+      expect((await call(ask(), attestEnv())).res.status).toBe(200);
+    });
+
+    it("maps the keeper's answers", async () => {
+      const cases: [() => Response, number, string?][] = [
+        [() => Response.json({ error: "bad nonce" }, { status: 400 }), 400, "bad nonce"],
+        [() => Response.json({ error: "this keeper has no attestation" }, { status: 404 }), 404, "this keeper has no attestation"],
+        [() => Response.json({ error: "busy; try again shortly" }, { status: 503 }), 503, "busy; try again shortly"],
+        [() => Response.json({ error: "the attestation service did not answer" }, { status: 503 }), 503, "the attestation service did not answer"],
+        [() => Response.json({ starting: "the keeper is starting" }, { status: 503 }), 503, "Lending is starting up. Try again in a minute."],
+        [() => Response.json({ error: "x" }, { status: 500 }), 502],
+        [() => Response.json({ error: "x" }, { status: 401 }), 502],
+        [() => Response.json({ message: "x" }, { status: 503 }), 502],
+        [() => new Response("<html>bad gateway</html>", { status: 502 }), 502],
+        [() => { throw new TypeError(`refused ${DKEY}`); }, 502],
+      ];
+      for (const [reply, status, error] of cases) {
+        mockFetch(reply);
+        const { res, body } = await call(ask(), attestEnv());
+        expect(res.status).toBe(status);
+        if (error !== undefined) expect(body).toEqual({ error });
+        else expect(body.error).toBeTypeOf("string");
+        expect(calls).toHaveLength(1);
+      }
+    });
+
+    it("has its own limits, the global one charged only for a valid request", async () => {
+      mockFetch(() => Response.json(ATTEST));
+      const seen: string[] = [];
+      const named = (name: string, ok = true) => ({ limit: async ({ key }: { key: string }) => (seen.push(`${name}:${key}`), { success: ok }) }) as RateLimit;
+      const e = lendEnv({ ...Object.fromEntries(LIMITS.map((n) => [n, named(n)])), LEND_ATTEST_LIMIT: named("LEND_ATTEST_LIMIT"), LEND_ATTEST_GLOBAL_LIMIT: named("LEND_ATTEST_GLOBAL_LIMIT") });
+      const ip = { "cf-connecting-ip": "203.0.113.7" };
+      await call(req(`/api/lend/attestation?keeper=${K2}&nonce=00`, { headers: ip }), e);
+      await call(req(`/api/lend/attestation?keeper=${TRADER}&nonce=${NONCE}`, { headers: ip }), e);
+      await call(req(`/api/lend/attestation?keeper=${K2}&nonce=${NONCE}`, { headers: ip }), e);
+      expect(seen).toEqual(["LEND_ATTEST_LIMIT:203.0.113.7", "LEND_ATTEST_LIMIT:203.0.113.7", "LEND_ATTEST_LIMIT:203.0.113.7", "LEND_ATTEST_GLOBAL_LIMIT:global"]);
+      for (const n of ["LEND_ATTEST_LIMIT", "LEND_ATTEST_GLOBAL_LIMIT"] as const) {
+        mockFetch(() => Response.json(ATTEST));
+        expect((await call(ask(), attestEnv({ [n]: named(n, false) }))).res.status, n).toBe(429);
+        expect((await call(ask(), attestEnv({ [n]: undefined }))).res.status, n).toBe(503);
+        expect(calls).toHaveLength(0);
+      }
+    });
+
+    it("works while lending or swaps are paused", async () => {
+      mockFetch(() => Response.json(ATTEST));
+      expect((await call(ask(), attestEnv({ LEND_PAUSED: "1", PAUSED: "1" }))).res.status).toBe(200);
+      expect(calls).toHaveLength(1);
+    });
+  });
+
   it("leaves the page CSP unchanged", async () => {
     const html = await worker.fetch(req("/"), lendEnv());
     expect(html.headers.get("content-security-policy")).toBe(

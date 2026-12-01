@@ -224,6 +224,10 @@ pub struct Lend {
     /// refuses one older than 90 s); default 45.
     #[serde(default)]
     pub price_refresh_secs: Option<u64>,
+    /// Where `/lend/attestation` gets its evidence; without it the route
+    /// answers 404.
+    #[serde(default)]
+    pub attestation: Option<crate::attest::Source>,
 }
 
 impl Lend {
@@ -388,7 +392,7 @@ pub struct Note {
     pub leaf: Option<u64>,
 }
 
-fn unhex(s: &str) -> Result<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Result<Vec<u8>> {
     ensure!(s.len().is_multiple_of(2), "odd hex");
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(Into::into))
@@ -883,6 +887,8 @@ pub struct Keeper<'a, L> {
     /// Positions (wallet and id) that left the book with no successor, since
     /// when.
     dropped: Mutex<HashMap<(String, u64), Instant>>,
+    attesting: Mutex<()>,
+    app_compose: OnceLock<String>,
     /// Held while the keeper runs: one keeper per state file.
     _lock: std::fs::File,
 }
@@ -1135,6 +1141,8 @@ impl<'a, L: Ledger> Keeper<'a, L> {
             funds_checked: Mutex::new(0),
             incomplete: AtomicBool::new(false),
             dropped: Mutex::default(),
+            attesting: Mutex::new(()),
+            app_compose: OnceLock::new(),
             _lock: lock,
         };
         k.recover()?;
@@ -2034,6 +2042,7 @@ impl<'a, L: Ledger> Keeper<'a, L> {
         let bad = || (400, "bad request".to_owned());
         let out = match (method, path) {
             ("GET", "/lend/pools") => self.pools().map_err(internal),
+            ("GET", "/lend/attestation") => self.attestation(url),
             ("POST", "/lend/account") => account_body(body)
                 .ok_or_else(bad)
                 .and_then(|(f, held)| self.account(f, &held)),
@@ -2083,6 +2092,33 @@ impl<'a, L: Ledger> Keeper<'a, L> {
             );
         }
         Ok((wallet, now))
+    }
+
+    fn attestation(&self, url: &str) -> Result<Value, Refusal> {
+        let Some(source) = &self.cfg.attestation else {
+            return refuse(404, "this keeper has no attestation");
+        };
+        let Some(nonce) = url
+            .split_once('?')
+            .and_then(|(_, q)| q.strip_prefix("nonce="))
+            .and_then(hex_bytes::<32>)
+        else {
+            return refuse(400, "bad nonce");
+        };
+        let Ok(_one_at_a_time) = self.attesting.try_lock() else {
+            return refuse(503, "busy; try again shortly");
+        };
+        crate::attest::evidence(
+            &source.dstack,
+            &self.app_compose,
+            &nonce,
+            &self.program,
+            self.signer,
+        )
+        .map_err(|e| {
+            log!("lend: attestation: {e:#}");
+            (503, "the attestation service did not answer".to_owned())
+        })
     }
 
     fn pools(&self) -> Result<Value> {
