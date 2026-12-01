@@ -126,6 +126,15 @@ impl Ledger for Probe<'_> {
     fn debt_held(&self) -> Result<u64> {
         self.inner.debt_held()
     }
+    fn debt_public(&self) -> Result<u64> {
+        self.inner.debt_public()
+    }
+    fn shield(&self, amount: u64) -> Result<String> {
+        self.inner.shield(amount)
+    }
+    fn init_reserve(&self, admin: &Keypair) -> Result<String> {
+        self.inner.init_reserve(admin)
+    }
     fn history(&self, payer: &Address, after: Option<&str>) -> Result<(Vec<Note>, Option<String>)> {
         self.inner.history(payer, after)
     }

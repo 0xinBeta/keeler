@@ -804,6 +804,21 @@ impl Ledger for LendChain {
         self.chain.balance(&self.kp, TSOL_TUSD.debt_mint)
     }
 
+    fn debt_public(&self) -> Result<u64> {
+        Ok(match self.rpc().get_account(debt_token_account(self))? {
+            Some(a) if a.data.len() >= 72 => u64::from_le_bytes(a.data[64..72].try_into()?),
+            _ => 0,
+        })
+    }
+
+    fn shield(&self, amount: u64) -> Result<String> {
+        fund(self, amount, debt_token_account(self))
+    }
+
+    fn init_reserve(&self, admin: &Keypair) -> Result<String> {
+        init_reserve(self, admin)
+    }
+
     fn history(&self, payer: &Address, after: Option<&str>) -> Result<(Vec<Note>, Option<String>)> {
         self.history_of(payer, after)
     }
