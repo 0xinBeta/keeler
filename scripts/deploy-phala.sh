@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Creates or updates the devnet CVM "keeler-devnet" on Phala Cloud from
 # deploy/phala/docker-compose.yml: the dealer (with the primary keeper) and
-# the standby keeper, each with only its own secrets. Then prints the app id
-# and the two public URLs, checks that both answer /health and that the
-# container logs are not public.
+# the standby keeper, each with only its own secrets. Then prints the app id,
+# the compose hash (a changed one means the attestation pins in deploy/phala
+# must be updated) and the two public URLs, checks that both answer /health
+# and that the container logs are not public.
 #
 #   scripts/deploy-phala.sh [--publish] [--registry-user <github user>]
 #                           [--instance-type <type>]
@@ -143,6 +144,7 @@ dealer_url=https://$app_id-47500.$domain
 standby_url=https://$app_id-47501.$domain
 echo "app id: $app_id"
 echo "compose hash: $(json_field 'd.get("compose_hash")' <<<"$cvm")"
+echo "if the compose hash changed, update deploy/phala/app-compose.json and deploy/phala/attestation.json from a verified run (docs/lend-deploy.md, \"A deploy that changes the compose\")"
 echo "dealer and primary keeper: $dealer_url"
 echo "standby keeper: $standby_url"
 
