@@ -137,7 +137,7 @@ jobs:
           (cd "$stage/keys/swap" && sha256sum --check --strict --quiet "$swap_sums")
           echo "lend keys: $(wc -l <lend/lend-keys.CHECKSUM) files match lend/lend-keys.CHECKSUM"
           echo "swap keys: $(wc -l <"$swap_sums") files match swap-keys.CHECKSUM"
-          cp deploy/devnet/dealer.json deploy/devnet/standby.json "$stage/config/"
+          cp deploy/devnet/dealer.json deploy/devnet/standby.json deploy/devnet/enclave-keys.json "$stage/config/"
           find "$stage" -type f | sort
       - name: Build the image
         run: docker build --platform linux/amd64 -t keeler-keeper:ci -f Dockerfile dist/image

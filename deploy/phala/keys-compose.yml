@@ -1,0 +1,15 @@
+services:
+  keys:
+    image: ghcr.io/0xinbeta/keeler-keeper@sha256:0000000000000000000000000000000000000000000000000000000000000000
+    command: ["enclave-keys", "/config/enclave-keys.json"]
+    restart: unless-stopped
+    ports:
+      - "47500:47500"
+    volumes:
+      - keys:/keys
+      - /var/run/dstack.sock:/var/run/dstack.sock
+    environment:
+      - KEELER_HTTP_KEY=${KEELER_HTTP_KEY}
+
+volumes:
+  keys:
