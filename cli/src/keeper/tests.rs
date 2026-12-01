@@ -57,6 +57,13 @@ struct World {
     peer_history_fails: bool,
     /// This keeper's own history read past its mark ("mark") is empty.
     history_honours_mark: bool,
+    /// The debt token in the keeper key's public account, and each amount
+    /// shielded from it.
+    public: u64,
+    shielded: Vec<u64>,
+    /// The admin of each reserve created; creating fails while `init_fails`.
+    inits: Vec<Address>,
+    init_fails: bool,
 }
 
 #[derive(Default)]
@@ -419,6 +426,25 @@ impl Ledger for Fake {
         let mut w = self.w();
         w.held_reads += 1;
         Ok(w.held)
+    }
+    fn debt_public(&self) -> Result<u64> {
+        Ok(self.w().public)
+    }
+    fn shield(&self, amount: u64) -> Result<String> {
+        let mut w = self.w();
+        w.public -= amount;
+        w.held += amount;
+        w.shielded.push(amount);
+        Ok("shield".into())
+    }
+    fn init_reserve(&self, admin: &Keypair) -> Result<String> {
+        let mut w = self.w();
+        if w.init_fails {
+            bail!("the fake refuses to create the reserve");
+        }
+        w.inits.push(admin.pubkey());
+        w.history.push(reserve_note(&fresh_reserve(0, 0), 0, 1));
+        Ok("init".into())
     }
     fn history(&self, payer: &Address, after: Option<&str>) -> Result<(Vec<Note>, Option<String>)> {
         let mut w = self.w();
@@ -2888,4 +2914,132 @@ fn without_the_setting_the_attestation_route_is_not_there() {
         attest(&k, &to_hex(&[7; 32])),
         (404, json!({ "error": "this keeper has no attestation" }))
     );
+}
+
+#[test]
+fn a_sealed_keeper_shields_its_own_debt_token_once_a_minute() {
+    let s = Setup::new("shield", "");
+    let shielded = || s.fake.w().shielded.clone();
+    {
+        let k = s.keeper();
+        s.fake.w().public = 500;
+        k.step().unwrap();
+        s.fake.advance(FUNDS_CHECK_SECS);
+        k.step().unwrap();
+        assert!(shielded().is_empty(), "a keeper whose key is not sealed");
+    }
+    let k = s.keeper().sealed(true);
+    k.step().unwrap();
+    assert_eq!(shielded(), vec![500]);
+    let w = s.fake.w();
+    assert_eq!((w.public, w.held), (0, 500));
+    drop(w);
+    s.fake.w().public = 70;
+    s.fake.advance(FUNDS_CHECK_SECS - 1);
+    k.step().unwrap();
+    assert_eq!(shielded(), vec![500]);
+    s.fake.advance(1);
+    k.step().unwrap();
+    assert_eq!(shielded(), vec![500, 70]);
+    s.fake.advance(FUNDS_CHECK_SECS);
+    k.step().unwrap();
+    assert_eq!(shielded(), vec![500, 70], "nothing to shield");
+}
+
+#[test]
+fn a_sealed_keeper_with_the_admin_key_creates_a_missing_reserve_once() {
+    let admin = Keypair::new();
+    let dir = temp("reserve-admin");
+    let admin_file = dir.join("admin.json");
+    std::fs::write(
+        &admin_file,
+        serde_json::to_vec(admin.to_bytes().as_slice()).unwrap(),
+    )
+    .unwrap();
+    let s = Setup::new(
+        "reserve",
+        &format!(r#","admin_key":{{"file":"{}"}}"#, admin_file.display()),
+    );
+    s.fake.w().history.clear();
+    let inits = || s.fake.w().inits.clone();
+    {
+        let k = s.keeper();
+        k.start();
+        assert!(inits().is_empty(), "a keeper whose key is not sealed");
+        s.fake.w().init_fails = true;
+        let k = k.sealed(true);
+        k.start();
+        assert!(inits().is_empty());
+        assert!(k.snapshot().unwrap().reserve.is_none());
+    }
+    s.fake.w().init_fails = false;
+    {
+        let k = s.keeper().sealed(true);
+        k.start();
+        assert_eq!(inits(), vec![admin.pubkey()]);
+        k.step().unwrap();
+        assert!(k.snapshot().unwrap().reserve.is_some());
+    }
+    let k = s.keeper().sealed(true);
+    assert!(k.snapshot().unwrap().reserve.is_some());
+    k.start();
+    assert_eq!(inits().len(), 1, "the reserve exists");
+    drop(k);
+    let no_admin = Setup::new("reserve-none", "");
+    no_admin.fake.w().history.clear();
+    no_admin.keeper().sealed(true).start();
+    assert!(no_admin.fake.w().inits.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_configured_test_price_is_posted_until_a_control_file_names_another() {
+    assert!(
+        lend_cfg(r#","test_price":{"vault":1,"price":5,"confidence":1}"#)
+            .check()
+            .is_ok()
+    );
+    for bad in [
+        r#","price":"pyth","test_price":{"vault":1,"price":5,"confidence":1}"#,
+        r#","role":"standby","test_price":{"vault":1,"price":5,"confidence":1}"#,
+    ] {
+        assert!(lend_cfg(bad).check().is_err(), "{bad}");
+    }
+    let mut main = lend_cfg(r#","test_price":{"vault":1,"price":5,"confidence":1}"#);
+    main.network = "mainnet".into();
+    assert!(main.check().is_err());
+    assert!(serde_json::from_str::<Lend>(&format!(
+        r#"{{"program_id":"{}","network":"{NET}","origins":["{ORIGIN}"],"test_price":{{"vault":1}}}}"#,
+        keeler_lend::ID
+    ))
+    .is_err());
+    let s = Setup::new(
+        "price-config",
+        &format!(
+            r#","test_price":{{"vault":1,"price":{},"confidence":2000}}"#,
+            7 * DOLLAR
+        ),
+    );
+    let k = s.keeper();
+    let posted = || s.fake.w().posted.clone();
+    assert!(k.refresh_price().unwrap(), "not the configured price");
+    assert!(!k.refresh_price().unwrap());
+    s.fake.advance(45);
+    assert!(k.refresh_price().unwrap());
+    assert_eq!(posted(), vec![(1, 7 * DOLLAR, 2000), (1, 7 * DOLLAR, 2000)]);
+    let want = TestPrice {
+        vault: 1,
+        price: 6 * DOLLAR,
+        confidence: 1_000,
+    };
+    write_private(&price_file(&s.state), &serde_json::to_vec(&want).unwrap()).unwrap();
+    assert!(k.refresh_price().unwrap());
+    assert_eq!(posted()[2], (1, 6 * DOLLAR, 1_000));
+    s.fake.w().quote = None;
+    std::fs::remove_file(price_file(&s.state)).unwrap();
+    assert!(
+        k.refresh_price().unwrap(),
+        "no price on chain: the configured one"
+    );
+    assert_eq!(posted()[3], (1, 7 * DOLLAR, 2000));
 }
