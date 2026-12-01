@@ -1,6 +1,9 @@
 //! The keeper without a chain: a fake [`Ledger`] that lands what it is sent
 //! (or not), and wallets that sign requests the way the page does.
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{atomic::AtomicUsize, Arc},
+};
 
 use borsh::BorshSerialize;
 use keeler_lend_sdk::IntentState;
@@ -2740,4 +2743,139 @@ fn allow_remote_and_env_keys_are_for_devnet_only() {
     let mut remote = open;
     remote["key"] = json!({"keychain": "http"});
     assert!(cfg("mainnet", keychain, remote).check().is_err());
+}
+
+const APP_COMPOSE: &str = "{\"docker_compose_file\":\"services: {}\\n\",\"name\":\"keeler\"}";
+
+fn guest_agent(socket: &Path, fail: bool) -> Arc<AtomicUsize> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let infos = Arc::new(AtomicUsize::new(0));
+    let counted = infos.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut request = String::new();
+            r.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut h = String::new();
+                r.read_line(&mut h).unwrap();
+                if h == "\r\n" {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            r.read_exact(&mut body).unwrap();
+            let (status, reply) = if fail {
+                (500, json!({ "error": "no quote" }))
+            } else if request.starts_with("POST /GetQuote HTTP/1.1") {
+                let ask: Value = serde_json::from_slice(&body).unwrap();
+                let report_data = ask["report_data"].as_str().unwrap();
+                (
+                    200,
+                    json!({
+                        "quote": format!("0400{report_data}"),
+                        "event_log": "[{\"imr\":3}]",
+                        "report_data": report_data,
+                        "vm_config": "{\"cpu_count\":2}",
+                    }),
+                )
+            } else if request.starts_with("GET /Info HTTP/1.1") {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let tcb = json!({ "rtmr3": "00", "app_compose": APP_COMPOSE });
+                (200, json!({ "app_id": "e9", "tcb_info": tcb.to_string() }))
+            } else {
+                (404, json!({}))
+            };
+            let text = reply.to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    infos
+}
+
+fn attest(k: &Keeper<Fake>, nonce: &str) -> (u16, Value) {
+    k.http(
+        "GET",
+        &format!("/lend/attestation?nonce={nonce}"),
+        b"",
+        false,
+    )
+}
+
+#[test]
+fn the_attestation_route_relays_the_guest_agent() {
+    let socket = std::env::temp_dir()
+        .join(format!("keeler-keeper-{}-attest", std::process::id()))
+        .join("agent.sock");
+    let s = Setup::new(
+        "attest",
+        &format!(r#","attestation":{{"dstack":"{}"}}"#, socket.display()),
+    );
+    let k = s.keeper();
+    let nonce = [0xab; 32];
+    let hex = to_hex(&nonce);
+    assert_eq!(
+        attest(&k, &hex),
+        (
+            503,
+            json!({ "error": "the attestation service did not answer" })
+        ),
+        "no socket"
+    );
+    let infos = guest_agent(&socket, false);
+    for bad in ["", "07", &hex.to_uppercase(), &format!("{hex}&x=1")] {
+        assert_eq!(attest(&k, bad), (400, json!({ "error": "bad nonce" })));
+    }
+    assert_eq!(k.http("GET", "/lend/attestation", b"", false).0, 400);
+    let (st, v) = attest(&k, &hex);
+    assert_eq!(st, 200, "{v}");
+    let b = crate::attest::binding(
+        &nonce,
+        &keeler_lend::ID,
+        &s.signer.pubkey(),
+        &keeler_lend::POOL_VIEWING,
+    );
+    assert_eq!(v["platform"], json!("dstack-tdx"));
+    assert_eq!(v["keeper"], json!(s.signer.pubkey().to_string()));
+    assert_eq!(v["quote"], json!(format!("0400{}", to_hex(&b))));
+    assert_eq!(v["eventLog"], json!("[{\"imr\":3}]"));
+    assert_eq!(v["vmConfig"], json!("{\"cpu_count\":2}"));
+    assert_eq!(v["appCompose"], json!(APP_COMPOSE));
+    let sig = hex_bytes::<64>(v["signature"].as_str().unwrap()).unwrap();
+    assert!(lend_auth::verify(
+        &s.signer.pubkey(),
+        &crate::attest::signed_bytes(&b),
+        &sig
+    ));
+    assert_eq!(attest(&k, &hex).0, 200);
+    assert_eq!(infos.load(Ordering::SeqCst), 1, "app-compose is read once");
+    let held = k.attesting.lock().unwrap();
+    assert_eq!(
+        attest(&k, &hex),
+        (503, json!({ "error": "busy; try again shortly" }))
+    );
+    drop(held);
+    std::fs::remove_file(&socket).unwrap();
+    guest_agent(&socket, true);
+    assert_eq!(attest(&k, &hex).0, 503, "the agent's error");
+}
+
+#[test]
+fn without_the_setting_the_attestation_route_is_not_there() {
+    let s = Setup::new("attest-none", "");
+    let k = s.keeper();
+    assert_eq!(
+        attest(&k, &to_hex(&[7; 32])),
+        (404, json!({ "error": "this keeper has no attestation" }))
+    );
 }

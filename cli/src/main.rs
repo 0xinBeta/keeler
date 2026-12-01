@@ -16,6 +16,7 @@ const USAGE: &str = "usage: keeler swap <config> <sell_mint> <buy_mint> <amount>
        keeler lend-fund <keeper config> <amount>
        keeler lend-balance <keeper config>
        keeler lend-sweep <keeper config>
+       keeler attest-check <site url> <dir with attestation.json, app-compose.json, docker-compose.yml>
        keeler deploy viewing-key <item> | check <plan> | program <plan> <out> | hand-over <plan> <program> <multisig> <index>";
 
 fn main() -> ExitCode {
@@ -123,6 +124,9 @@ fn run(args: &[String]) -> Result<()> {
             for sig in sigs {
                 println!("swept: {sig}");
             }
+        }
+        [cmd, site, dir] if cmd == "attest-check" => {
+            keeler::attest::check_site(site, std::path::Path::new(dir))?
         }
         [cmd, rest @ ..] if cmd == "deploy" => keeler::deploy::cli(rest)?,
         [cmd, cfg] if cmd == "refund" => {
