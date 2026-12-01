@@ -1,12 +1,15 @@
 name: Live devnet check
 
-# Runs scripts/check-live.sh against the live devnet site every 15 minutes and by hand.
-# The job fails when a check fails. A failed check opens one issue labelled live-check, assigned
-# to and mentioning the repository owner, and locks it, unless this workflow's own issue is open
-# already; the first passing run after it comments and closes that issue. Only issues opened by
-# github-actions with that label are read or changed.
+# Runs scripts/check-live.sh against the live devnet site every 15 minutes and by hand, then
+# `keeler attest-check` from the keeper image named by digest in deploy/phala/docker-compose.yml,
+# against the pins in deploy/phala. The job fails when either fails. A failed run opens one issue
+# labelled live-check, assigned to and mentioning the repository owner, with both steps' lines, and
+# locks it, unless this workflow's own issue is open already; the first run where both pass
+# comments and closes that issue. Only issues opened by github-actions with that label are read or
+# changed.
 # A manual run can expect another network, which fails the config check on purpose and so
-# exercises the issue path; it reads the site like any run and changes nothing there.
+# exercises the issue path; it reads the site like any run and changes nothing there. A manual run
+# with issue set to false, such as one from a branch, leaves the issue alone.
 # PRICE_ACCOUNT is the devnet test price account: the PDA ["price", vault 1 (u64 LE)] of the
 # deployed lend program CqfpHokrAewSvYhwN6sN8Uazt2UdBootqUj98hSi2ysL. A new deployment of the
 # program changes it.
@@ -21,6 +24,10 @@ on:
       network:
         description: The network /api/config must report
         default: devnet
+      issue:
+        description: Open or close the outage issue
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -51,18 +58,32 @@ jobs:
         env:
           NETWORK: ${{ inputs.network || 'devnet' }}
         run: scripts/check-live.sh "$SITE" "$NETWORK" "$PRICE_ACCOUNT" | tee "$RUNNER_TEMP/check.txt"
-      - name: Open or close the outage issue
+      - name: Check the attestation
+        id: attest
         if: ${{ !cancelled() && steps.check.outcome != 'skipped' }}
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          image=$(sed -n 's/^[[:space:]]*image:[[:space:]]*//p' deploy/phala/docker-compose.yml | sort -u)
+          if [[ ! $image =~ ^ghcr\.io/0xinbeta/keeler-keeper@sha256:[0-9a-f]{64}$ ]]; then
+            echo "FAIL  attestation: deploy/phala/docker-compose.yml does not name one keeper image by digest" | tee -a "$RUNNER_TEMP/check.txt"
+            exit 1
+          fi
+          docker pull --quiet "$image" >/dev/null
+          docker run --rm -v "$PWD/deploy/phala:/pins:ro" "$image" attest-check "$SITE" /pins 2>&1 | tee -a "$RUNNER_TEMP/check.txt"
+      - name: Open or close the outage issue
+        if: ${{ !cancelled() && steps.check.outcome != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.issue) }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          OUTCOME: ${{ steps.check.outcome }}
+          CHECK: ${{ steps.check.outcome }}
+          ATTEST: ${{ steps.attest.outcome }}
           OWNER: ${{ github.repository_owner }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           open=$(gh issue list --app github-actions --label "$LABEL" --state open --json number --jq '.[0].number // empty')
-          if [[ $OUTCOME == success ]]; then
+          if [[ $CHECK == success && $ATTEST == success ]]; then
             if [[ -n $open ]]; then gh issue close "$open" --comment "The live checks pass again: $RUN_URL"; fi
             exit 0
           fi
@@ -75,7 +96,7 @@ jobs:
             echo "@$OWNER the live devnet site failed its check: $RUN_URL"
             echo
             echo '```text'
-            tr -d '`' <"$RUNNER_TEMP/check.txt" 2>/dev/null || echo "The check step left no output ($OUTCOME)."
+            tr -d '`' <"$RUNNER_TEMP/check.txt" 2>/dev/null || echo "The check steps left no output (site $CHECK, attestation $ATTEST)."
             echo '```'
             echo
             echo 'What each failure means: docs/lend-deploy.md, "When the live check fails". This issue closes itself on the first passing run.'
