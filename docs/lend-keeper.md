@@ -256,6 +256,8 @@ and device the app's contract allows.
 The source only opens. A missing file, one that does not open, or a guest agent that does not
 answer is an error; nothing makes a key there. Nothing reads such a key from the environment, an
 argument or a clear file, and nothing exports it. On mainnet it is refused like `file` and `env`.
+It gives only a keypair: as the Helius key or an HTTP key it is refused when the key is read, so a
+keypair never ends up in a URL or a header.
 
 `keeler enclave-keys <config>` makes them, on the CVM's first boot. The config is
 
@@ -272,7 +274,9 @@ argument or a clear file, and nothing exports it. On mainnet it is refused like 
 It opens each file, or when it is absent makes a keypair from the system's randomness, seals it under
 the epochs the CVM booted with, writes it to a temporary file in the same directory (mode 0600,
 synced), links it to the final name (an existing file is never replaced), syncs the directory and
-reads it back. Then it serves, behind `x-keeler-key` (at least 16 characters), `GET /health` and
+reads it back; a file that does not read back is removed, so the next start makes it again. A
+temporary file a crash left behind (`.<name>.sealing`) is removed first. It logs, per file name,
+whether it opened or made it. Then it serves, behind `x-keeler-key` (at least 16 characters), `GET /health` and
 `GET /lend/enclave-keys`:
 
 ```json
@@ -287,10 +291,14 @@ A keeper whose keeper key is `sealed`, in the dealer or alone, also:
 
 - at start, when `admin_key` is set and the chain shows no reserve after the keeper's recovery,
   creates it as `keeler lend-init-reserve` does (the keeper pays, the admin co-signs; the program
-  refuses a second one). A failure is logged and the keeper serves on; the next start tries again.
-- once a minute, with the funds check, shields whatever debt token the keeper key's own token
-  account holds to its lend address, as `keeler lend-fund` does. So a sealed keeper is funded by
-  sending the debt token to its address.
+  refuses a second one). Send the keeper key SOL before its first start with the admin key; a
+  failure (no SOL, say) is logged and the keeper serves on, and only a restart tries again.
+- once a minute, after the pass's own work (a liquidation never waits on it), shields the debt
+  token the keeper key's own token account holds to its lend address, as `keeler lend-fund` does,
+  once it is at least the smallest supply (`limits.min_supply`, at least the program's minimum):
+  a smaller balance waits, so dust sent to the key costs the keeper nothing. So a sealed keeper is
+  funded by sending the debt token to its address. Send it in one transfer of at least the largest
+  position's debt: each transfer becomes its own note, and a liquidation merges at most 4 notes.
 
 A keeper whose key comes from `file`, `keychain` or `env` does neither.
 
