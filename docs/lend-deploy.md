@@ -1,8 +1,10 @@
 # Deploying Keeler Lend to devnet
 
-`scripts/deploy-lend-devnet.sh [--estimate] [name]` deploys the lend program as deployment `name`
-(default `lend`). It spends SOL from the deploy key: run `--estimate` first, which sends
-nothing.
+`scripts/deploy-lend-devnet.sh [--estimate] [--enclave-keys <file>] [name]` deploys the lend
+program as deployment `name` (default `lend`). It spends SOL from the deploy key: run `--estimate`
+first, which sends nothing. With `--enclave-keys` the keepers, the pool viewing key and the admin
+come from keys made inside the CVM ("Keys made inside the enclave", below) instead of the
+Keychain.
 
 ## Before
 
@@ -203,6 +205,143 @@ hash, so the live check's attestation step fails until the pins follow. On a bra
 
 The pins are only as good as the derivation run that backs them: a value copied from a quote that
 `attest-derive.yml` did not derive says only that the CVM has not changed since.
+
+## Keys made inside the enclave
+
+For a deployment whose two keeper keys, pool key and admin key are made by the image inside the
+CVM and never leave it in clear. The CVM uses Phala's key manager on Base (`DstackKms`,
+`0x2f83172A49584C017F2B256F0FB2Dca14126Ba9C`) instead of Phala's own: the key that seals the keys is
+released only to a compose hash, on a device, that the app's contract on Base allows, on an OS image
+the key manager allows. The swap dealer's key is not one of them: it stays a Keychain key.
+
+**ETH** marks a step that spends ETH on Base from the owner key, the Keychain item
+`keeler-base-deployer` (a hex private key holding a little ETH, used for nothing else; it owns the
+app contract and is the only authority over it); **SOL** as above. Only
+`scripts/deploy-phala.sh --kms base` reads that item, into the `PRIVATE_KEY` environment value of
+its `phala deploy` call; `ETH_RPC_URL`, if set, is the Base RPC the CLI uses.
+
+The files:
+
+- `deploy/devnet/enclave-keys.json`, baked into the image as `/config/enclave-keys.json`: the HTTP
+  server (port 47500, key from `KEELER_HTTP_KEY`), the guest agent's socket and the four sealed files
+  under `/keys` (`primary.sealed`, `standby.sealed`, `pool.sealed`, `admin.sealed`).
+- `deploy/phala/keys-compose.yml`, the first boot: one service, `keys`, running
+  `keeler enclave-keys /config/enclave-keys.json`, the volume `keys` at `/keys`, the guest agent's
+  socket and only `KEELER_HTTP_KEY`. Its image digest is a placeholder of zeros that
+  `scripts/deploy-phala.sh` refuses until it is set. In the image, `/keys` belongs to the image's
+  user, so the new volume is writable.
+- `deploy/phala/app.json`: the pins `scripts/check-dstack-app.sh` checks the chain against (below).
+
+In order:
+
+1. Build the image (`gh workflow run image.yml` on `main`) and set its digest in
+   `deploy/phala/keys-compose.yml`.
+2. **ETH** (the app's creation, about 253,000 gas), **public**: the first boot.
+
+   ```sh
+   scripts/deploy-phala.sh --name keeler-devnet-2 --compose deploy/phala/keys-compose.yml --kms base
+   ```
+
+   The CLI creates the app contract on Base from the owner key (`deployAndRegisterApp`: owner the
+   key's address, upgrades not disabled, any device not allowed, this host's device and this
+   compose's hash allowed); the app id is the contract's address. Same OS image and instance type
+   as `keeler-devnet`, so the derived MRTD and RTMR0 to RTMR2 pins still apply. The script hands
+   over only `KEELER_HTTP_KEY` (it hands over exactly the Keychain items whose `${NAME}` the compose
+   names), checks that the `keys` logs are not public and that port 47500 answers `/health`. On its
+   first start `keeler enclave-keys` makes the four keys and writes them sealed to the volume on the
+   CVM's encrypted disk.
+3. Read the public keys, with the HTTP key:
+
+   ```sh
+   curl -sS -H @<(printf 'x-keeler-key: %s\n' "$(security find-generic-password -s keeler-devnet-dealer-http-key -w)") \
+     https://<app id>-47500.<gateway domain>/lend/enclave-keys >target/enclave-keys-<name>.json
+   ```
+
+   The reply holds `keepers` (primary first), `poolViewing`, `admin` and `appCompose`. Write
+   `appCompose` exactly (no added newline) to `deploy/phala/keys-app-compose.json`: its SHA-256 is
+   the first-boot compose hash. The reply is not attested: if it was changed on the way, the
+   keepers refuse to start later and the reserve's creation fails, and the cure is another program
+   deployment.
+4. **SOL**: the program, built for those keys.
+
+   ```sh
+   scripts/deploy-lend-devnet.sh --estimate --enclave-keys target/enclave-keys-<name>.json <name>
+   scripts/deploy-lend-devnet.sh --enclave-keys target/enclave-keys-<name>.json <name>
+   ```
+
+   The script checks the three values' shapes before it builds anything, reads no keeper, standby
+   or pool Keychain item and does not require the first keeper to be the swap dealer.
+   `keeler-devnet-deploy` pays and is the upgrade authority, nothing more; the admin compiled in is
+   the enclave's.
+5. `deploy/devnet/*` for the new deployment (configs with sealed key sources, `build-params.json`),
+   a new image from them, its digest in `deploy/phala/docker-compose.yml`, whose services mount the
+   same volume `keys`.
+6. **ETH** (`addComposeHash`, about 53,000 gas), **public**: the keepers, as an update of the same
+   CVM.
+
+   ```sh
+   scripts/deploy-phala.sh --name keeler-devnet-2 --kms base
+   ```
+
+   Every compose change of this CVM is such an update: the CLI first sends `addComposeHash` for the
+   new hash from the owner key, then updates the CVM. Earlier hashes stay allowed until removed. The
+   volume survives the update, a restart and a stop and start, so the keepers open the sealed files.
+   `--publish` then points the Worker at the CVM: the dealer's address from
+   `deploy/devnet/dealer.json`, the keepers' from `deploy/devnet/build-params.json`.
+7. Fill `deploy/phala/app.json` and run the app check (below); it must pass.
+8. **ETH**, **public**: remove the first-boot compose hash, one owner transaction
+   `removeComposeHash(<first-boot hash>)` on the app contract (no script here sends it). Until then
+   a CVM booted from the first-boot compose still gets the sealing key. The check counts hashes ever
+   added, removed ones included, so `keys-app-compose.json` stays in `composes`.
+
+What follows from this:
+
+- A compose change needs the owner key and changes the pins: `addComposeHash` (step 6), the new
+  app-compose text in `deploy/phala/` and its file name in `app.json`'s `composes`, as well as the
+  attestation pins ("A deploy that changes the compose").
+- A host migration: `allowAnyDevice` is false, so the CVM on another host gets no keys until the
+  owner adds that host's device id, one **ETH** transaction `addDevice(<device id>)`, and the id is
+  added to `app.json`'s `devices`. No script sends it.
+- The CVM's disk is the only copy of the four keys. Deleting the CVM or losing its disk loses them,
+  and the devnet pool with them; a new CVM under the same app id starts with an empty disk.
+
+### The app check
+
+`scripts/check-dstack-app.sh <deploy/phala dir> [rpc url]` reads the chain at one head block and
+compares it with `<dir>/app.json`:
+
+```json
+{"chain_id": 8453, "kms": "0x2f83…", "kms_from_block": 33267739, "app": "0x…",
+ "from_block": <the app's creation block>, "owner": "0x…", "implementation": "0x…",
+ "allow_any_device": false, "require_tcb_up_to_date": false,
+ "devices": ["<64 hex>"], "os_images": ["<64 hex>", ...],
+ "composes": ["keys-app-compose.json", "app-compose.json"]}
+```
+
+It requires the chain id; the app's `owner()`; its ERC-1967 implementation slot, and exactly one
+`Upgraded` event (the proxy's creation) naming the same implementation; `allowAnyDevice()` false
+and `requireTcbUpToDate()` as pinned; the devices ever added equal to `devices` and the compose
+hashes ever added equal to the SHA-256 of each file in `composes` (removed ones count in both, and
+none may be added twice); and the OS images the key manager ever allowed (`OsImageHashAdded`, and
+`EpochPolicyChanged` for the `os-image` policy, at any root epoch) equal to `os_images`. The app's
+logs are read from `from_block`, the key manager's from `kms_from_block`, and each range must hold
+the contract's `Initialized(1)` event, so a start block after the contract's creation fails. Any
+difference is one `FAIL` line and exit 1; so is a missing `app.json`. It prints the addresses,
+counts and hashes it read and nothing secret.
+
+The pins are first observed: after step 6, run the check with the values known (the app id from
+`deploy-phala.sh`, the owner key's address, the key manager's `appImplementation()`, the creation
+block) and each value on chain that is not pinned is printed in its `FAIL` line. Read each before
+pinning it: an owner, implementation, device, compose hash or OS image this repository cannot
+account for is what the check exists to catch.
+
+The RPC: the default, Tenderly's public Base gateway, serves logs of any age at 1,000 blocks per
+call; reading the key manager from its creation (block 33,267,739) is over 31,000 calls and takes
+hours. `CHECK_DSTACK_PAGE` sets the blocks per call for an RPC that allows more; each call is tried
+6 times (`CHECK_DSTACK_RETRIES`, default 5 retries) with a doubling delay (`CHECK_DSTACK_RETRY_DELAY`,
+default 3 s). Base's own public RPC refuses `eth_getLogs`, and PublicNode's serves 50,000 blocks per
+call but only about the last 13.7 million blocks. `scripts/test-check-dstack-app.sh` runs the check
+against a stub RPC in CI.
 
 ## When the live check fails
 
