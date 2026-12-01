@@ -158,12 +158,13 @@ jobs:
       - run: pnpm test
 
   live-check:
-    name: Live check script (shellcheck, stub server test)
+    name: Live check and derivation scripts (shellcheck, stub server tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck scripts/check-live.sh scripts/test-check-live.sh
+      - run: shellcheck scripts/check-live.sh scripts/test-check-live.sh scripts/derive-measurements.sh scripts/test-derive-measurements.sh
       - run: scripts/test-check-live.sh
+      - run: scripts/test-derive-measurements.sh

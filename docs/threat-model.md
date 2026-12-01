@@ -233,24 +233,60 @@ after it. References are at the end of the section.
   `docs/lend-deploy.md`, "On Phala Cloud"). Their keys are the existing devnet keys, made on the
   operator's machine, read from its Keychain by `scripts/deploy-phala.sh` and passed in as encrypted
   environment values; the Helius API key passed in is `keeler-helius-api-key`, the item
-  `docs/mainnet-runbook.md` also names. The key manager is Phala's (`--kms phala`). Nothing checks
-  an attestation of this CVM: not the page, not the Worker, not a command in this repository. The
-  operator still knows every key, and none of the properties below hold for it. Phala can stop the
-  CVM, and with it both devnet keepers; its gateway ends TLS, so it sees the shared HTTP key and
-  every request and reply in clear, account views included; and its key manager decides who receives
-  the keys that open the encrypted environment values.
+  `docs/mainnet-runbook.md` also names. The key manager is Phala's (`--kms phala`). The operator
+  still knows every key. Phala can stop the CVM, and with it both devnet keepers; its gateway ends
+  TLS, so it sees the shared HTTP key and every request and reply in clear, account views included;
+  and its key manager decides who receives the keys that open the encrypted environment values.
+- Since 2026-12-01 each keeper answers `/lend/attestation`, served publicly by the Worker as
+  `/api/lend/attestation` (`docs/lend-api.md`), and `keeler attest-check <site url> deploy/phala`
+  checks it; the live check runs it every 15 minutes (`.github/workflows/live.yml`). For each keeper
+  address compiled into the lend program it establishes: an Intel TDX quote that verifies against
+  Intel's root with collateral the checker fetches from Intel, from a TD not in debug mode, made for
+  the checker's own nonce, with a TCB status listed in `deploy/phala/attestation.json`; MRTD and
+  RTMR0 to RTMR2 equal to the pinned values; an RTMR3 event log that replays to the quote, with the
+  pinned `app-id`, `os-image-hash`, `key-provider` and `storage-encrypted` events; a `compose-hash`
+  event equal to the SHA-256 of `deploy/phala/app-compose.json`, which embeds
+  `deploy/phala/docker-compose.yml` byte for byte; and report data that binds that keeper address,
+  the program id and the pool viewing key, signed by that keeper's key. So an instance running the
+  published image holds that keeper key now.
+- The pinned MRTD and RTMR0 to RTMR2 are derived, not copied from a quote: `attest-derive.yml`
+  gives one keeper's quote, event log and VM configuration to dstack's verifier (0.6.5, pinned by
+  digest), which recomputes them from the measurement document the VM's configuration carries and
+  from ACPI tables it regenerates for the declared VM shape (dstack's TDX "lite" path; run
+  46655403720). The verifier checks that document against the VM
+  configuration's `os_image_hash`, and the derivation requires that to be the pinned one: the
+  SHA-256 of the image's checksum file, which lists the document's hash, and the value the
+  `mkosi-os-v0.6.5` release notes give for `dstack-0.6.5`. The release notes print the document's
+  other MRTD (the other add-pages variant); the verifier accepts the one in the quote. Nobody here
+  rebuilt, re-measured or opened the image, and on this path the verifier does not report whether
+  it is a development one: that it is the production flavour rests on the release's naming. It
+  matters because the pinned pre-launch script appends `ssh_authorized_keys` from the
+  host-supplied, unmeasured `/dstack/user_config` to root's keys, which is inert only on an image
+  that ships no SSH server. The pins are only as good as that run; it
+  runs again on every pull request that changes `deploy/phala`. Observed at the first run: TCB status
+  `UpToDate`, no advisory ids.
+- What it does not establish: that only the enclave knows the keys (the operator made them and
+  knows them); that requests reach only the attested instance (they are not encrypted to it, so
+  Phala's gateway and the Worker read them); anything about Phala's key manager, whose policy is
+  Phala's (the `key-provider` pin records which key manager it is and protects nothing); anything in
+  the page, which checks no attestation; that the TD that attested is the one answering
+  `/api/lend/*`, or the only holder of the key (the Worker chooses the backend, and the operator
+  knows the key); that the image was built from this repository (that rests on a workflow log, not
+  a reproducible build). None of the other properties below hold for it.
 - Phala's documentation describes a public Trust Center report for every app
   (`https://trust.phala.com/app/<app id>`). This CVM's report, opened on 2026-11-26, answered HTTP
   503 with "Phala Trust Center is temporarily unavailable for maintenance." The documentation also
   describes an app attestation route that answers only for CVMs that opted into what it calls public
-  TCB info. This CVM was deployed with `--no-public-sysinfo`; whether that flag is the same setting
-  is not established. Whether a third party can fetch its quote or measurements without the
-  operator's Phala API key has not been established. What a third party can check today: the compose
-  file in this repository, the image by its digest (a public package), and the log of the workflow
-  run that built and pushed it, which prints that digest. The compose hash cannot be recomputed from
-  this repository: Phala hashes its own `app-compose.json`, which wraps the compose file and is not
-  committed here.
-- The only attestation this repository checks is Helius' prover's, through the Rings SDK ("The
+  TCB info. The committed app-compose text shows `public_sysinfo` off and `public_tcbinfo` on, so
+  they are separate settings, and port 8090 is in its port policy: by dstack's source the guest
+  agent answers `Info` there (measurements, event log, app-compose text) and no quote for a
+  caller's own report data. A request to that port through the gateway on 2026-12-01 got no HTTP
+  answer; Phala's own route was not tried. The route above does not depend on either. What a third party can also check:
+  the image by its digest (a public package) and the log of the workflow run that built and pushed
+  it, which prints that digest. The compose hash can be recomputed from this repository: it is the
+  SHA-256 of `deploy/phala/app-compose.json`, Phala's wrapper of the compose file, committed byte for
+  byte as the CVM's guest agent gave it.
+- The other attestation this repository checks is Helius' prover's, through the Rings SDK ("The
   prover" above).
 
 ### Common to both platforms [proposal]

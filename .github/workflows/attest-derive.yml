@@ -1,0 +1,35 @@
+name: Derive the attested measurements
+
+# Runs scripts/derive-measurements.sh against the live devnet site: one keeper's attestation goes to
+# dstack's own verifier, which recomputes MRTD and RTMR0 to RTMR2 from the measurement document in the VM
+# config, and the job fails unless they and the os-image-hash equal deploy/phala/attestation.json.
+# Runs by hand and on pull requests that change deploy/phala, the script or this file, never on a schedule (the pins change only
+# with a deploy). It reads the site and changes nothing there. Runs only in 0xinBeta/keeler.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - deploy/phala/**
+      - scripts/derive-measurements.sh
+      - .github/workflows/attest-derive.yml
+
+permissions:
+  contents: read
+
+jobs:
+  derive:
+    name: Derive the measurements with dstack's verifier
+    if: github.repository == '0xinBeta/keeler'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SITE: https://keeler.xterminbeta.workers.dev
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Derive and compare
+        shell: bash
+        run: scripts/derive-measurements.sh "$SITE" deploy/phala/attestation.json
