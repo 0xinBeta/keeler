@@ -135,6 +135,7 @@ def logs(address, start, head):
         for entry in got:
             if (not isinstance(entry, dict) or str(entry.get("address", "")).lower() != address
                     or not isinstance(entry.get("topics"), list) or not entry["topics"]
+                    or not all(isinstance(t, str) for t in entry["topics"])
                     or not re.fullmatch("0x[0-9a-fA-F]+", str(entry.get("blockNumber", "")))
                     or not low <= int(entry["blockNumber"], 16) <= high or entry.get("removed")):
                 raise Stop(f"logs {address} {low}-{high}: a log outside the request: {json.dumps(entry)[:160]}")
@@ -274,5 +275,7 @@ try:
     main()
 except Stop as e:
     fail(str(e))
+except Exception as e:
+    fail(f"unexpected reply: {e.__class__.__name__}: {str(e)[:200]}")
 sys.exit(1 if failed else 0)
 PY
