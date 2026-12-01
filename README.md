@@ -66,9 +66,12 @@ address compiled into the lend program, a passing check establishes:
   TD not in debug mode, made for the checker's own nonce, with a TCB status listed in
   `deploy/phala/attestation.json`;
 - its MRTD and RTMR0 to RTMR2 equal the pinned ones, which dstack's own verifier derived
-  (`.github/workflows/attest-derive.yml`, run 46655403720): from the measurement document that the VM's configuration carries for that OS image, which it first checks against the pinned `os-image-hash`, and from ACPI tables it regenerates for the declared VM shape. That ties them to the
-  measurement document dstack publishes with the `dstack-0.6.5` release, not to a rebuild or a
-  re-measurement of the image by anyone here;
+  (`.github/workflows/attest-derive.yml`, run 46655403720) from the measurement document the VM's
+  configuration carries and from ACPI tables it regenerates for the declared VM shape. The verifier
+  checks that document against the configuration's `os_image_hash`, and the derivation requires
+  that to be the pinned `os-image-hash`: the value the `mkosi-os-v0.6.5` release notes give for
+  `dstack-0.6.5`. So the pins are tied to what dstack published for that release, not to a rebuild
+  or a re-measurement of the image by anyone here;
 - its RTMR3 event log replays to the quote, and its `app-id`, `os-image-hash`, `key-provider` and
   `storage-encrypted` events equal the pinned ones;
 - its `compose-hash` event is the SHA-256 of `deploy/phala/app-compose.json`, which embeds
@@ -346,10 +349,14 @@ run closes it (`docs/lend-deploy.md`, "When the live check fails").
 The derivation workflow (`.github/workflows/attest-derive.yml`, `scripts/derive-measurements.sh`)
 runs by hand and on pull requests that change `deploy/phala`: it gives one keeper's quote, event log
 and VM configuration to dstack's verifier (`ghcr.io/dstack-tee/dstack-verifier` 0.6.5, pinned by
-digest), which recomputes MRTD and RTMR0 to RTMR2 from the measurement document that the VM's configuration carries for that OS image, which the verifier first checks against the pinned `os-image-hash`, and from ACPI tables it regenerates for the declared VM shape, and fails
-unless the quote it accepted carries the values in `deploy/phala/attestation.json`. On this path
-the verifier downloads no image and does not report whether the image is a development one; the
-pinned `os-image-hash` is the one the `dstack-0.6.5` release publishes.
+digest), which recomputes MRTD and RTMR0 to RTMR2 from the measurement document in the VM's
+configuration (checked against the configuration's `os_image_hash`, which the script requires to be
+the pinned one) and from ACPI tables it regenerates for the declared VM shape, and fails unless the
+quote it accepted carries the values in `deploy/phala/attestation.json`. On this path the verifier
+downloads no image and does not report whether the image is a development one. The pinned
+`os-image-hash` is the value the `mkosi-os-v0.6.5` release notes give for `dstack-0.6.5`, the
+production flavour by name; nobody here opened the image. The release notes print the document's
+other MRTD (the other add-pages variant).
 
 The keeper image workflow (`.github/workflows/image.yml`) runs on pull requests that touch
 `Dockerfile`, `deploy/` or the workflow, and by hand. It builds the keeper with

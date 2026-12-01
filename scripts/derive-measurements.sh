@@ -10,9 +10,9 @@
 # the declared VM shape; it downloads no image, so it does not say whether the
 # image is a development one. Then requires the verifier to accept the quote,
 # the event log, the OS image hash and the ACPI tables, and not to call the
-# image a development image; the os_image_hash in the VM config and the one
-# the verifier reports to equal the pinned os-image-hash; and the MRTD and
-# RTMR0 to RTMR2 of the quote it accepted to equal the pinned ones.
+# image a development image; the os_image_hash in the VM config, which is the
+# one the verifier checks against, to equal the pinned os-image-hash; and the
+# MRTD and RTMR0 to RTMR2 of the quote it accepted to equal the pinned ones.
 # Prints one line per check, "ok" or "FAIL", and exits 1 when any fails.
 # Usage: scripts/derive-measurements.sh <site url> <attestation.json>
 # DERIVE_VERIFIER (an executable given the request file that prints the
@@ -97,7 +97,7 @@ for flag in quote_verified event_log_verified os_image_hash_verified acpi_tables
 done
 case $(jq -r '.details.os_image_is_dev' "$d") in
     false) ok "os image: production, version $(jq -r '.details.os_image_version' "$d")" ;;
-    null) ok "os image: development or not is not reported on this path; the pinned os-image-hash names the release" ;;
+    null) ok "os image: whether it is a development image is not reported on the lite path and not checked here" ;;
     *) fail "os image: os_image_is_dev is $(jq -r '.details.os_image_is_dev' "$d")" ;;
 esac
 
@@ -122,5 +122,4 @@ else
     fail "quote: not a version 4 TDX quote"
 fi
 compare "vm config os_image_hash" "$(jq -r '.vmConfig | fromjson? | .os_image_hash // empty | strings' "$dir/reply.json")" '.events["os-image-hash"]'
-compare os-image-hash "$(jq -r '.details.app_info.os_image_hash // empty | strings | ascii_downcase' "$d")" '.events["os-image-hash"]'
 exit "$failed"

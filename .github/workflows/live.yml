@@ -42,7 +42,7 @@ jobs:
     name: Check the live devnet site
     if: github.repository == '0xinBeta/keeler'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       SITE: https://keeler.xterminbeta.workers.dev
       LABEL: live-check
@@ -69,8 +69,16 @@ jobs:
             echo "FAIL  attestation: deploy/phala/docker-compose.yml does not name one keeper image by digest" | tee -a "$RUNNER_TEMP/check.txt"
             exit 1
           fi
-          docker pull --quiet "$image" >/dev/null
-          docker run --rm -v "$PWD/deploy/phala:/pins:ro" "$image" attest-check "$SITE" /pins 2>&1 | tee -a "$RUNNER_TEMP/check.txt"
+          if ! docker pull --quiet "$image" >/dev/null; then
+            echo "FAIL  attestation: could not pull $image" | tee -a "$RUNNER_TEMP/check.txt"
+            exit 1
+          fi
+          token=$(openssl rand -hex 16)
+          code=0
+          echo "::stop-commands::$token"
+          docker run --rm -v "$PWD/deploy/phala:/pins:ro" "$image" attest-check "$SITE" /pins 2>&1 | tee -a "$RUNNER_TEMP/check.txt" || code=$?
+          echo "::$token::"
+          exit "$code"
       - name: Open or close the outage issue
         if: ${{ !cancelled() && steps.check.outcome != 'skipped' && (github.event_name != 'workflow_dispatch' || inputs.issue) }}
         shell: bash
@@ -95,8 +103,11 @@ jobs:
           {
             echo "@$OWNER the live devnet site failed its check: $RUN_URL"
             echo
+            echo "Site check: $CHECK. Attestation check: $ATTEST."
+            echo
             echo '```text'
-            tr -d '`' <"$RUNNER_TEMP/check.txt" 2>/dev/null || echo "The check steps left no output (site $CHECK, attestation $ATTEST)."
+            LC_ALL=C tr -d '`\000-\011\013-\037' <"$RUNNER_TEMP/check.txt" 2>/dev/null | head -c 60000 || true
+            echo
             echo '```'
             echo
             echo 'What each failure means: docs/lend-deploy.md, "When the live check fails". This issue closes itself on the first passing run.'

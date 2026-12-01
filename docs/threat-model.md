@@ -251,10 +251,18 @@ after it. References are at the end of the section.
   published image holds that keeper key now.
 - The pinned MRTD and RTMR0 to RTMR2 are derived, not copied from a quote: `attest-derive.yml`
   gives one keeper's quote, event log and VM configuration to dstack's verifier (0.6.5, pinned by
-  digest), which recomputes them from the measurement document that the VM's configuration carries for that OS image, which the verifier first checks against the pinned `os-image-hash`, and from ACPI tables it regenerates for the declared VM shape (dstack's TDX "lite" path; run 46655403720). So they are tied to the measurement
-  document dstack publishes with the `dstack-0.6.5` release, whose hash the pinned `os-image-hash`
-  is; nobody here rebuilt or re-measured the image, and on this path the verifier does not report
-  whether the image is a development one. The pins are only as good as that run; it
+  digest), which recomputes them from the measurement document the VM's configuration carries and
+  from ACPI tables it regenerates for the declared VM shape (dstack's TDX "lite" path; run
+  46655403720). The verifier checks that document against the VM
+  configuration's `os_image_hash`, and the derivation requires that to be the pinned one: the
+  SHA-256 of the image's checksum file, which lists the document's hash, and the value the
+  `mkosi-os-v0.6.5` release notes give for `dstack-0.6.5`. The release notes print the document's
+  other MRTD (the other add-pages variant); the verifier accepts the one in the quote. Nobody here
+  rebuilt, re-measured or opened the image, and on this path the verifier does not report whether
+  it is a development one: that it is the production flavour rests on the release's naming. It
+  matters because the pinned pre-launch script appends `ssh_authorized_keys` from the
+  host-supplied, unmeasured `/dstack/user_config` to root's keys, which is inert only on an image
+  that ships no SSH server. The pins are only as good as that run; it
   runs again on every pull request that changes `deploy/phala`. Observed at the first run: TCB status
   `UpToDate`, no advisory ids.
 - What it does not establish: that only the enclave knows the keys (the operator made them and
@@ -269,8 +277,11 @@ after it. References are at the end of the section.
   (`https://trust.phala.com/app/<app id>`). This CVM's report, opened on 2026-11-26, answered HTTP
   503 with "Phala Trust Center is temporarily unavailable for maintenance." The documentation also
   describes an app attestation route that answers only for CVMs that opted into what it calls public
-  TCB info. This CVM was deployed with `--no-public-sysinfo`; whether that flag is the same setting
-  is not established. The route above does not depend on either. What a third party can also check:
+  TCB info. The committed app-compose text shows `public_sysinfo` off and `public_tcbinfo` on, so
+  they are separate settings, and port 8090 is in its port policy: by dstack's source the guest
+  agent answers `Info` there (measurements, event log, app-compose text) and no quote for a
+  caller's own report data. A request to that port through the gateway on 2026-12-01 got no HTTP
+  answer; Phala's own route was not tried. The route above does not depend on either. What a third party can also check:
   the image by its digest (a public package) and the log of the workflow run that built and pushed
   it, which prints that digest. The compose hash can be recomputed from this repository: it is the
   SHA-256 of `deploy/phala/app-compose.json`, Phala's wrapper of the compose file, committed byte for

@@ -22,9 +22,9 @@ IMAGE = "4771a29e03e93f0e2d5e37174cd8bb1112942c9689deb36b16c5df9e183d8623"
 def quote(case):
     if case == "shortquote":
         return "0400"
-    mr = lambda n: "%096d" % n
-    return ("04000000" + "81000000" + "0" * 352 + mr(2 if case == "mrtd" else 1) + "0" * 288
-            + mr(2) + mr(3) + mr(5 if case == "rtmr2" else 4) + "0" * 224)
+    mr = lambda name, n: "%096d" % (n + 4 if case == name else n)
+    return (("05000000" if case == "version" else "04000000") + "81000000" + "0" * 352 + mr("mrtd", 1)
+            + "0" * 288 + mr("rtmr0", 2) + mr("rtmr1", 3) + mr("rtmr2", 4) + "0" * 224)
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -78,20 +78,18 @@ jq 'del(.rtmr1)' "$dir/pins.json" >"$dir/pins-partial.json"
 cat >"$dir/verifier" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-jq -e '(.quote | test("^0400")) and .event_log == "[{\"imr\":3}]" and (.vm_config | fromjson | .cpu_count) == 2 and (keys | length) == 3' "$1" >/dev/null ||
+jq -e '(.quote | test("^0[45]00")) and .event_log == "[{\"imr\":3}]" and (.vm_config | fromjson | .cpu_count) == 2 and (keys | length) == 3' "$1" >/dev/null ||
     { echo "stub verifier: unexpected request $(cat "$1")" >&2; exit 1; }
 if [[ $VERDICT == garbage ]]; then echo "Error: could not download the image" >&2; exit 1; fi
 jq -n --arg case "$VERDICT" '{
     is_valid: ($case != "invalid"),
     reason: (if $case == "invalid" then "Internal error: quote verification failed" else null end),
     details: {
-        quote_verified: ($case != "invalid"), event_log_verified: true,
+        quote_verified: ($case != "invalid"), event_log_verified: ($case != "noeventlog"),
         os_image_hash_verified: ($case != "noimage"), acpi_tables_verified: ($case != "noacpi"),
         os_image_is_dev: (if $case == "dev" then true elif $case == "devnull" then null else false end),
         os_image_version: "0.6.5", tcb_status: "UpToDate", advisory_ids: ["INTEL-SA-00837"],
-        app_info: {
-            os_image_hash: (if $case == "osimage" then ("00" * 32) else "4771a29e03e93f0e2d5e37174cd8bb1112942c9689deb36b16c5df9e183d8623" end)
-        }
+        app_info: {}
     }}'
 if [[ $VERDICT == invalid ]]; then exit 1; fi
 SH
@@ -110,7 +108,7 @@ expect() {
         "$root/scripts/derive-measurements.sh" "http://127.0.0.1:$port/$case" "$dir/$pins" >"$dir/out" 2>&1 || code=$?
     fails=$(grep '^FAIL' "$dir/out" || true)
     if [[ $want == pass ]]; then
-        if ((code != 0)) || [[ -n $fails ]] || (($(grep -c '^ok' "$dir/out") != 14)); then verdict=WRONG; fi
+        if ((code != 0)) || [[ -n $fails ]] || (($(grep -c '^ok' "$dir/out") != 13)); then verdict=WRONG; fi
     elif ((code != 1)) || [[ -z $fails ]] || grep -v -E "^FAIL  ($want)" <<<"$fails" >/dev/null; then
         verdict=WRONG
     fi
@@ -125,11 +123,14 @@ expect good noimage 'os_image_hash_verified: false'
 expect good noacpi 'acpi_tables_verified: false'
 expect good dev 'os image: os_image_is_dev is true'
 expect good devnull pass
-expect mrtd good 'mrtd: derived 0+2, pinned 0+1'
-expect rtmr2 good 'rtmr2: derived 0+5, pinned 0+4'
+expect good noeventlog 'event_log_verified: false'
+expect mrtd good 'mrtd: derived 0+5, pinned 0+1'
+expect rtmr0 good 'rtmr0: derived 0+6, pinned 0+2'
+expect rtmr1 good 'rtmr1: derived 0+7, pinned 0+3'
+expect rtmr2 good 'rtmr2: derived 0+8, pinned 0+4'
 expect shortquote good 'quote: not a version 4 TDX quote'
+expect version good 'quote: not a version 4 TDX quote'
 expect vmhash good 'vm config os_image_hash: derived 0+, pinned 4771a29e'
-expect good osimage 'os-image-hash: derived 0+, pinned 4771a29e'
 expect good garbage 'verifier: no answer \(Error: could not download the image\)'
 expect good good 'rtmr1: no pinned value in .*pins-partial.json' pins-partial.json
 expect nokeepers good 'config: no lending keeper listed'

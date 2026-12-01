@@ -185,18 +185,21 @@ hash, so the live check's attestation step fails until the pins follow. On a bra
 
 1. `gh workflow disable live.yml`.
 2. `scripts/deploy-phala.sh` (it prints the compose hash).
-3. From the operator's machine, with the HTTP key, read one keeper's
-   `/lend/attestation?nonce=<64 hex>` directly from its gateway URL, before the Worker serves it:
-   first check that neither `appCompose` nor `vmConfig` contains any Keychain value the script
-   passes in, then read both texts. Stop if they hold anything that should not be public.
+3. The new app-compose text is public as soon as the CVM restarts (the Worker already routes to
+   it), so read the compose file for values that should not be public before step 2. This step
+   confirms it afterwards: from the operator's machine, with the HTTP key, read one keeper's
+   `/lend/attestation?nonce=<64 hex>` from its gateway URL, check that neither `appCompose` nor
+   `vmConfig` contains any Keychain value the script passes in, then read both texts.
 4. Deploy the Worker.
 5. Write `appCompose` to `deploy/phala/app-compose.json` exactly (no added newline), and fill
    `deploy/phala/attestation.json` from the values `keeler attest-check` prints on a GitHub runner
    (`gh workflow run live.yml --ref <branch> -f issue=false`) and those the derivation prints.
 6. The derivation (`attest-derive.yml`) must pass on the pull request, which runs it because it
    changes `deploy/phala`; `gh workflow run attest-derive.yml --ref <branch>` runs it again.
-7. `gh workflow run live.yml --ref <branch> -f issue=false` passes; `gh workflow enable live.yml`;
-   merge.
+7. `gh workflow run live.yml --ref <branch> -f issue=false` passes (enable the workflow for that
+   one dispatch if `gh` refuses a disabled one, then disable it again); merge; then
+   `gh workflow enable live.yml`. Enabled before the merge, a scheduled run checks the new CVM
+   against the old pins on `main` and opens the issue.
 
 The pins are only as good as the derivation run that backs them: a value copied from a quote that
 `attest-derive.yml` did not derive says only that the CVM has not changed since.
