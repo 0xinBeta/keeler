@@ -34,6 +34,7 @@ They hold note openings (amount, blinding, state) and transaction signatures, ne
 | `/lend/account` | POST | yes | the signed fields, and `tickets`: the open tickets the page holds (at most 8, not signed) | `{receipts: [{pool, shares, message}], positions: [{vault, position, collateral, debtShares, message}], intents: [{id, purpose, amount, expiry, status}], index?: {supply, borrow, at}}` |
 | `/lend/ticket` | POST | yes | signed fields, `purpose`, `amount`, and `pool` (supply) or `vault` + `position` (deposit, repay) | `{id, expiry, signature, keeper}` |
 | `/lend/build` | POST | yes | signed fields, `op`; redeem: `pool`, exactly one of `amount`, `shares`, and optionally `receipt`; draw: `vault`, `position`, `borrow`, `withdraw` | `{transaction, outputs, now, bound?, index?, keeper}` |
+| `/lend/attestation?nonce=<64 lowercase hex>` | GET | no | none | `{platform, keeper, quote, eventLog, vmConfig, appCompose, signature}` (see "Attestation") |
 
 Amounts are decimal strings of base units (u64). `vault` is a number, `position` a decimal string
 of a u63.
@@ -174,6 +175,39 @@ UTF-8 "keeler-lend-ticket-v1" ‖ program (32) ‖ wallet (32) ‖ id (16) ‖ p
 deposit and repay. The pool id is the pool's index in `/api/config` `lend.pools` plus 1. A new
 deposit takes a fresh random position id below 2^63, chosen by the page. The page proves an intent
 with exactly the ticket's purpose, target, amount and expiry.
+
+## Attestation
+
+`GET /lend/attestation?nonce=<64 lowercase hex>`, the caller's 32-byte nonce, answers when the
+keeper's `lend.attestation` names the dstack guest agent's socket (`docs/lend-keeper.md`). It works
+whether lending is paused or not. The page does not call it; `keeler attest-check` does, through the
+Worker's `/api/lend/attestation?keeper=<address>&nonce=<64 hex>`.
+
+```
+binding = SHA-512(UTF-8 "keeler-keeper-attest-v1" ‖ nonce (32) ‖ program id (32)
+                  ‖ keeper address (32) ‖ pool viewing key (33))          152 bytes hashed
+```
+
+The program id, the keeper set and the pool viewing key are the values the binary was compiled with
+(`KEELER_LEND_PROGRAM_ID`, `KEELER_LEND_KEEPERS`, `KEELER_LEND_POOL_VIEWING`). The keeper asks the
+guest agent for a TDX quote whose `report_data` is the binding (`POST /GetQuote`), reads the
+app-compose text from the agent's `GET /Info` once (`tcb_info.app_compose`), and answers:
+
+| Field | What |
+| --- | --- |
+| `platform` | `dstack-tdx` |
+| `keeper` | The keeper's address (base58) |
+| `quote` | The TDX quote, lowercase hex, as the agent gave it |
+| `eventLog` | The agent's `event_log` string, unchanged: a JSON array of every event-log entry |
+| `vmConfig` | The agent's `vm_config` string, unchanged: a JSON object |
+| `appCompose` | The app-compose text, byte for byte as the agent gave it (`compose-hash` is its SHA-256) |
+| `signature` | 128 lowercase hex: the keeper key's Ed25519 signature over `"keeler-keeper-attest-sig-v1" ‖ binding` |
+
+Errors, each `{"error": ...}`: 400 `bad nonce` (missing, not 64 lowercase hex, or another query
+parameter after it); 404 `this keeper has no attestation` (no `lend.attestation`); 503
+`busy; try again shortly` while another attestation is in flight (one at a time per keeper);
+503 `the attestation service did not answer` when the socket is missing, refuses, answers anything
+but a 200, a chunked or over-1-MiB reply, or takes over 20 s for both calls together.
 
 ## Intents
 
