@@ -941,7 +941,7 @@ fn accrued(note: &Note, now: u64) -> Result<core::Reserve> {
     core::accrue(&r, now.max(r.last_update), core::TUSD_POOL.fee_bps).map_err(|e| anyhow!("{e}"))
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N]> {
     let mut b = [0; N];
     getrandom::getrandom(&mut b).map_err(|e| anyhow!("randomness: {e}"))?;
     Ok(b)

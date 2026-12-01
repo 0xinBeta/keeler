@@ -10,14 +10,16 @@ use solana_keypair::Keypair;
 use spr_client::Rpc;
 
 /// Where a secret comes from. `file` is for local test keys only; `env`
-/// names an environment variable, for a container that has no Keychain.
-/// Mainnet takes only `keychain`.
+/// names an environment variable, for a container that has no Keychain;
+/// `sealed` is a keypair sealed in a dstack CVM ([`crate::seal`]), which
+/// only opens. Mainnet takes only `keychain`.
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KeySource {
     File(PathBuf),
     Keychain(String),
     Env(String),
+    Sealed(crate::seal::Sealed),
 }
 
 impl KeySource {
@@ -33,6 +35,7 @@ impl KeySource {
                 .to_owned(),
             KeySource::Keychain(name) => keychain_secret(name)?,
             KeySource::Env(name) => env_secret(name)?,
+            KeySource::Sealed(sealed) => sealed.open()?,
         })
     }
 
@@ -423,7 +426,7 @@ fn read(path: &str) -> Result<String> {
 
 /// serde's messages can echo the offending value, which may be a secret, so
 /// only the error category and position are reported.
-fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     serde_json::from_str(text).map_err(|e| {
         anyhow!(
             "invalid config ({:?} error at line {} column {})",
