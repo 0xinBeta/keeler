@@ -237,7 +237,7 @@ after it. References are at the end of the section.
   still knows every key. Phala can stop the CVM, and with it both devnet keepers; its gateway ends
   TLS, so it sees the shared HTTP key and every request and reply in clear, account views included;
   and its key manager decides who receives the keys that open the encrypted environment values.
-- Since TBD-AT-SHIP each keeper answers `/lend/attestation`, served publicly by the Worker as
+- Since 2026-12-01 each keeper answers `/lend/attestation`, served publicly by the Worker as
   `/api/lend/attestation` (`docs/lend-api.md`), and `keeler attest-check <site url> deploy/phala`
   checks it; the live check runs it every 15 minutes (`.github/workflows/live.yml`). For each keeper
   address compiled into the lend program it establishes: an Intel TDX quote that verifies against
@@ -251,10 +251,12 @@ after it. References are at the end of the section.
   published image holds that keeper key now.
 - The pinned MRTD and RTMR0 to RTMR2 are derived, not copied from a quote: `attest-derive.yml`
   gives one keeper's quote, event log and VM configuration to dstack's verifier (0.6.5, pinned by
-  digest), which recomputes them from the OS image named by `os-image-hash` and from the VM's
-  configuration, ACPI tables included (run TBD-AT-SHIP). The pins are only as good as that run; it
+  digest), which recomputes them from the measurement document that the VM's configuration carries for that OS image, which the verifier first checks against the pinned `os-image-hash`, and from ACPI tables it regenerates for the declared VM shape (dstack's TDX "lite" path; run 46655403720). So they are tied to the measurement
+  document dstack publishes with the `dstack-0.6.5` release, whose hash the pinned `os-image-hash`
+  is; nobody here rebuilt or re-measured the image, and on this path the verifier does not report
+  whether the image is a development one. The pins are only as good as that run; it
   runs again on every pull request that changes `deploy/phala`. Observed at the first run: TCB status
-  TBD-AT-SHIP.
+  `UpToDate`, no advisory ids.
 - What it does not establish: that only the enclave knows the keys (the operator made them and
   knows them); that requests reach only the attested instance (they are not encrypted to it, so
   Phala's gateway and the Worker read them); anything about Phala's key manager, whose policy is

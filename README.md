@@ -50,13 +50,13 @@ Built with Claude Code.
 
 On devnet the dealer, which hosts the primary keeper, and the standby keeper run as two containers
 in one Phala Cloud CVM (Intel TDX, OS image `dstack-0.6.5`), deployed on 2026-11-26 and updated on
-TBD-AT-SHIP by `scripts/deploy-phala.sh` from `deploy/phala/docker-compose.yml`
+2026-12-01 by `scripts/deploy-phala.sh` from `deploy/phala/docker-compose.yml`
 (`docs/lend-deploy.md`, "On Phala Cloud").
 
 - App id: `e9682954e48a61d39c561952f52116c4bd6270c0`
-- Image: `ghcr.io/0xinbeta/keeler-keeper@sha256:TBD-AT-SHIP`, built from commit `TBD-AT-SHIP` by run
-  TBD-AT-SHIP of the "Keeper image" workflow
-- Compose hash: `TBD-AT-SHIP`, the SHA-256 of `deploy/phala/app-compose.json`
+- Image: `ghcr.io/0xinbeta/keeler-keeper@sha256:87bd40acd355d2333dbe34dcaf680776118a60901013d32f10ab7f4853860b61`,
+  built from commit `c048735` by run 46651822188 of the "Keeper image" workflow
+- Compose hash: `bb26987ec1170d91c75120387f67bcad1de36da7bc08b8dec2c4e3934a6d2f3a`, the SHA-256 of `deploy/phala/app-compose.json`
 
 Each keeper answers an attestation through the site (`/api/lend/attestation`, `docs/lend-api.md`),
 and `keeler attest-check` checks it against the values pinned in `deploy/phala`. For each keeper
@@ -65,8 +65,10 @@ address compiled into the lend program, a passing check establishes:
 - an Intel TDX quote that verifies against Intel's root with collateral fetched from Intel, from a
   TD not in debug mode, made for the checker's own nonce, with a TCB status listed in
   `deploy/phala/attestation.json`;
-- its MRTD and RTMR0 to RTMR2 equal the pinned ones, which dstack's own verifier derived from the OS
-  image and the VM's configuration (`.github/workflows/attest-derive.yml`, run TBD-AT-SHIP);
+- its MRTD and RTMR0 to RTMR2 equal the pinned ones, which dstack's own verifier derived
+  (`.github/workflows/attest-derive.yml`, run 46655403720): from the measurement document that the VM's configuration carries for that OS image, which it first checks against the pinned `os-image-hash`, and from ACPI tables it regenerates for the declared VM shape. That ties them to the
+  measurement document dstack publishes with the `dstack-0.6.5` release, not to a rebuild or a
+  re-measurement of the image by anyone here;
 - its RTMR3 event log replays to the quote, and its `app-id`, `os-image-hash`, `key-provider` and
   `storage-encrypted` events equal the pinned ones;
 - its `compose-hash` event is the SHA-256 of `deploy/phala/app-compose.json`, which embeds
@@ -98,7 +100,7 @@ From a checkout, with Docker, the published image:
 
 ```sh
 docker run --rm -v "$PWD/deploy/phala:/pins:ro" \
-  ghcr.io/0xinbeta/keeler-keeper@sha256:TBD-AT-SHIP \
+  ghcr.io/0xinbeta/keeler-keeper@sha256:87bd40acd355d2333dbe34dcaf680776118a60901013d32f10ab7f4853860b61 \
   attest-check https://keeler.xterminbeta.workers.dev /pins
 ```
 
@@ -344,8 +346,10 @@ run closes it (`docs/lend-deploy.md`, "When the live check fails").
 The derivation workflow (`.github/workflows/attest-derive.yml`, `scripts/derive-measurements.sh`)
 runs by hand and on pull requests that change `deploy/phala`: it gives one keeper's quote, event log
 and VM configuration to dstack's verifier (`ghcr.io/dstack-tee/dstack-verifier` 0.6.5, pinned by
-digest), which recomputes MRTD and RTMR0 to RTMR2 from the OS image, and fails unless they and the
-`os-image-hash` equal `deploy/phala/attestation.json`.
+digest), which recomputes MRTD and RTMR0 to RTMR2 from the measurement document that the VM's configuration carries for that OS image, which the verifier first checks against the pinned `os-image-hash`, and from ACPI tables it regenerates for the declared VM shape, and fails
+unless the quote it accepted carries the values in `deploy/phala/attestation.json`. On this path
+the verifier downloads no image and does not report whether the image is a development one; the
+pinned `os-image-hash` is the one the `dstack-0.6.5` release publishes.
 
 The keeper image workflow (`.github/workflows/image.yml`) runs on pull requests that touch
 `Dockerfile`, `deploy/` or the workflow, and by hand. It builds the keeper with
