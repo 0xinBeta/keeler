@@ -91,7 +91,7 @@ Or alone, with no swap program: `keeler keeper <config>`, where the config is
 | `network` | The name in the session text the wallet signs (`Network: <network>`); must match the page's. Lowercase letters, digits and `-`; any name containing `mainnet` is treated as mainnet. The keeper (and the dealer) refuse to start when the RPC's genesis hash is not that network's (`mainnet`, `devnet`, anything else local) |
 | `origins` | Required: the page origins a session may name (`Origin:` in its text), each `https://host` or `http://host[:port]`; on mainnet `https://` only |
 | `poll_secs` | Seconds between passes (1 to 60) |
-| `key` | The keeper key; default the config's `key`. It must be one of the program's `KEEPERS` |
+| `key` | The keeper key; default the config's `key`. It must be one of the program's `KEEPERS`. A `sealed` source makes the keeper look after itself (below, "Sealed keys") |
 | `pool_key` | The pool key; default the keeper key. The viewing key it derives must be the program's `POOL_VIEWING`. On mainnet it must not be a keeper key |
 
 Both are checked against what the binary was compiled with: the keeper is built with the deployed
@@ -105,12 +105,13 @@ not that feature, are what make it a mainnet keeper.
 | --- | --- |
 | `role` | `primary` (default) or `standby`. A standby liquidates a position only once it has been past the threshold for `standby_grace_secs` (default 45, at most 600; the clock restarts when it recovers), and re-posts the test price only `price_refresh_secs` + 15 s after the last post, never over a fresh one (its `price_refresh_secs` is at most 60) |
 | `liquidation_priority_fee` | Micro-lamports per compute unit on liquidations and their funding self-transfer; default `network.priority_fee` (which every other keeper and dealer transaction pays, default 0). Both are at most 5,000,000 |
-| `admin_key` | Only for `keeler lend-init-reserve` |
+| `admin_key` | For `keeler lend-init-reserve`, and for a keeper whose key is sealed, which creates the reserve itself |
 | `state_file` | Default `~/.local/state/keeler/keeper-<keeper pubkey>.json`. A leading `~/` here and in `pause_file` is the home directory |
 | `pause_file` | While this file exists: no new supply tickets or fills, no deposit tickets or fills that open a position, no borrowing |
 | `price` | `test`: the vault's test price account (local networks, devnet). `pyth`: the vault's Pyth `PriceUpdateV2` account compiled into the program |
 | `attestation` | Optional, `{"dstack": "<socket path>"}`: the dstack guest agent's unix socket (`/var/run/dstack.sock` in a dstack CVM), from which `/lend/attestation` gets a TDX quote (`docs/lend-api.md`, "Attestation"). Without it the route answers 404. Nothing reads the socket until a request comes, so a missing or unreadable socket only makes the route answer 503. The 20 s bound covers the exchange once connected; connecting has no timeout, so a guest agent that stops accepting connections holds the one attestation slot (later requests answer 503 `busy`) until the keeper restarts |
 | `price_refresh_secs` | `price: "test"` only: how often the keeper re-posts the test price (5 to 80, default 45; the program refuses a price older than 90 s, the keeper's own draws one older than 65 s) |
+| `test_price` | Optional, `{"vault", "price", "confidence"}`: the test price the keeper posts while no control file names one (below, "The test price"). Refused on mainnet, with `price` other than `test`, and on a standby |
 | `limits.max_pool_size` | Most the pool may hold: supply plus open supply tickets, checked at the ticket and again at the fill (a supply that no longer fits waits out its expiry and is refunded) |
 | `limits.max_supply_per_wallet` | Most one wallet may have supplied: its receipts' value plus its open supply tickets |
 | `limits.max_total_collateral`, `max_position_collateral` | Most collateral in all positions, and in one, open deposit tickets counted; both checked at the ticket and again at the fill. A deposit into an existing position (a top-up, which may save it) is never held to `max_total_collateral` |
@@ -132,8 +133,8 @@ The `max_*` caps are off at 0. Open tickets of other wallets count toward the po
 (`max_pool_size`, `max_total_collateral`) only once their intent has been seen on chain, so
 unfunded tickets cannot fill a cap for everyone; a wallet's own open tickets always count against
 it. On mainnet the keeper refuses to start with any cap at 0, `min_position_debt` at 0, an
-`http://` origin, the keeper, pool, admin, Helius or (standalone) HTTP key read from a file or the
-environment, `http.allow_remote`, or `price: "test"`; the dealer refuses a `faucet` section, a key
+`http://` origin, the keeper, pool, admin, Helius or (standalone) HTTP key read from a file, the
+environment or a sealed file, `http.allow_remote`, `price: "test"` or `test_price`; the dealer refuses a `faucet` section, a key
 read from a file or the environment, or `http.allow_remote`.
 
 Each connection is read on a thread of its own, up to 16 at once; the 17th gets a 503. A client
@@ -171,6 +172,7 @@ them coarse in `/lend/pools`; while the bad debt exceeds the surplus, borrowing 
 | `keeler lend-set-price <keeper config> <vault> <price> <confidence>` | Writes the vault's test price (debt base units per collateral base unit x 1e12, so $10 per tSOL in tUSD is `10000000000`) and saves it as the value a running keeper keeps posting. Refused when `network` is `mainnet` or `price` is not `test`; the program refuses it in a build without `test-price` |
 | `keeler lend-fund <keeper config> <amount>` | Shields `amount` (base units) of the debt token from the keeper key's own token account to the keeper's lend address, where its liquidations pay from. The keeper key pays the fee |
 | `keeler lend-balance <keeper config>` | The debt token and the collateral held privately at the keeper's lend address, and the largest position's debt in its state file (with a note when the funds are short) |
+| `keeler enclave-keys <config>` | Opens or makes the sealed keeper, pool and admin keys in a dstack CVM and serves their public keys (below, "Sealed keys") |
 | `keeler attest-check <site url> <dir>` | Checks the attestation of every keeper the binary was compiled with, through the site's `/api/lend/attestation`; below |
 | `keeler lend-sweep <keeper config>` | Unshields the collateral liquidations paid to the keeper's lend address to the keeper key's public account, four notes per transaction. Refused when there is no separate `pool_key` (the lend address is then the dealer's own wallet and its SOL is swap inventory) |
 
@@ -221,7 +223,9 @@ with `pyth`) the keeper keeps the vault's test price fresh: before each pass, wh
 older than `price_refresh_secs` or does not hold the wanted value, it posts it again with chain time
 as the publish time. The wanted value is the control file `<state_file without extension>.price.json`
 (`{"vault", "price", "confidence"}`, mode 0600) that `keeler lend-set-price` writes, else the price
-already on chain. So `lend-set-price` moves the price a running keeper keeps (how a liquidation is
+already on chain. With no control file, `lend.test_price` (primary only) comes before the price
+on chain, so a keeper whose key no one outside the CVM holds still has a price to post; moving it
+then takes a new config, and so a new image. So `lend-set-price` moves the price a running keeper keeps (how a liquidation is
 triggered by hand), and the keeper never invents a price: with no control file and no account it
 posts nothing. Each post costs a transaction fee.
 
@@ -236,6 +240,68 @@ a config for the same pool and one of its keeper keys, still posts the price on 
 file on that machine, next to that config's state file); the CVM keepers then keep re-posting the
 price on chain, so the new price stays. A control file left on that machine is read only by a
 keeper started there with that config.
+
+## Sealed keys
+
+A key source `{"sealed": {"dstack": "/var/run/dstack.sock", "file": "/keys/primary.sealed"}}` is a
+Solana keypair sealed in a dstack CVM. The file holds a header (`KEELSEAL`, version 1, the key
+manager's root epoch and app epoch as little-endian 32-bit numbers, a 24-byte random nonce) and the
+keypair's JSON array encrypted with XChaCha20-Poly1305 under the key the guest agent gives for
+`POST /v1/GetKey` `{"domain": "keeler/seal/v1", "algorithm": "ed25519"}` with the header's two
+epochs; the associated data is `keeler-sealed-v1`, the two epochs and the file's name (not its
+directory), so a file renamed to another role does not open. That key depends on the key manager's
+root key, the app id and the epochs; the key manager releases it only to a CVM whose compose hash
+and device the app's contract allows.
+
+The source only opens. A missing file, one that does not open, or a guest agent that does not
+answer is an error; nothing makes a key there. Nothing reads such a key from the environment, an
+argument or a clear file, and nothing exports it. On mainnet it is refused like `file` and `env`.
+
+`keeler enclave-keys <config>` makes them, on the CVM's first boot. The config is
+
+```json
+{
+  "http": { "listen": "0.0.0.0:47500", "key": { "env": "KEELER_HTTP_KEY" }, "allow_remote": true },
+  "dstack": "/var/run/dstack.sock",
+  "keepers": ["/keys/primary.sealed", "/keys/standby.sealed"],
+  "pool": "/keys/pool.sealed",
+  "admin": "/keys/admin.sealed"
+}
+```
+
+It opens each file, or when it is absent makes a keypair from the system's randomness, seals it under
+the epochs the CVM booted with, writes it to a temporary file in the same directory (mode 0600,
+synced), links it to the final name (an existing file is never replaced), syncs the directory and
+reads it back. Then it serves, behind `x-keeler-key` (at least 16 characters), `GET /health` and
+`GET /lend/enclave-keys`:
+
+```json
+{ "keepers": ["<base58>", "..."], "poolViewing": "<66 hex>", "admin": "<base58>", "appCompose": "<the guest agent's app-compose text>" }
+```
+
+`poolViewing` is the viewing key the pool key derives (`keeler deploy viewing-key` gives the same
+for a Keychain item). The program and the keeper image are built for these values; the Worker does
+not forward this path.
+
+A keeper whose keeper key is `sealed`, in the dealer or alone, also:
+
+- at start, when `admin_key` is set and the chain shows no reserve after the keeper's recovery,
+  creates it as `keeler lend-init-reserve` does (the keeper pays, the admin co-signs; the program
+  refuses a second one). A failure is logged and the keeper serves on; the next start tries again.
+- once a minute, with the funds check, shields whatever debt token the keeper key's own token
+  account holds to its lend address, as `keeler lend-fund` does. So a sealed keeper is funded by
+  sending the debt token to its address.
+
+A keeper whose key comes from `file`, `keychain` or `env` does neither.
+
+Limits:
+
+- The pool key's only copy is the sealed file on the CVM's disk. A new CVM, or a lost disk, freezes
+  the pool for good.
+- A file opens only under the epochs it records. After a key manager root or app epoch change, new
+  files would seal under the new epochs; moving an old file to them (re-sealing) is not built.
+- Nothing pays out collateral that liquidations earn: it stays at the keeper's lend address, and
+  `keeler lend-sweep` needs the keeper key, which only the CVM holds.
 
 ## The queue
 
@@ -375,7 +441,7 @@ that position id does not open a new position for 2 minutes.
   one is not.)
 - Put the keeper, pool or admin key in a file or the config. Use the Keychain (`{"keychain": "..."}`);
   `{"env": "NAME"}` (the trimmed value of that environment variable) is for a devnet container that
-  has no Keychain.
+  has no Keychain, `{"sealed": {...}}` for a devnet CVM whose keys are made inside it.
 - Run with `price: "test"` on mainnet (the keeper refuses to), or set `http.allow_remote` on a host
   where anything but its own gateway reaches the port; the Worker is the only client.
 - Let the keeper's debt-token balance run out: liquidations need it. Keep at least the largest
