@@ -259,9 +259,11 @@ In order:
 
    The reply holds `keepers` (primary first), `poolViewing`, `admin` and `appCompose`. Write
    `appCompose` exactly (no added newline) to `deploy/phala/keys-app-compose.json`: its SHA-256 is
-   the first-boot compose hash. The reply is not attested: if it was changed on the way, the
-   keepers refuse to start later and the reserve's creation fails, and the cure is another program
-   deployment.
+   the first-boot compose hash. The reply is not attested, and a reply changed on the way is not
+   always caught by the keepers refusing to start: if only the standby's address was swapped, the
+   primary still starts while someone else holds a key compiled in as a keeper. Only
+   `keeler attest-check` over every compiled keeper catches that (step 8). The cure for a changed
+   reply is another program deployment.
 4. **SOL**: the program, built for those keys.
 
    ```sh
@@ -276,7 +278,11 @@ In order:
 5. `deploy/devnet/*` for the new deployment (configs with sealed key sources, `build-params.json`),
    a new image from them, its digest in `deploy/phala/docker-compose.yml`, whose services mount the
    same volume `keys`.
-6. **ETH** (`addComposeHash`, about 53,000 gas), **public**: the keepers, as an update of the same
+6. **SOL**: send devnet SOL to each new keeper address before the keeper compose first starts:
+   the primary creates the reserve when it starts, and without SOL it needs a restart to try
+   again. Send each keeper its debt token in one transfer: the keeper shields what its public token
+   account holds.
+7. **ETH** (`addComposeHash`, about 53,000 gas), **public**: the keepers, as an update of the same
    CVM.
 
    ```sh
@@ -286,17 +292,21 @@ In order:
    Every compose change of this CVM is such an update: the CLI first sends `addComposeHash` for the
    new hash from the owner key, then updates the CVM. Earlier hashes stay allowed until removed. The
    volume survives the update, a restart and a stop and start, so the keepers open the sealed files.
-   `--publish` then points the Worker at the CVM: the dealer's address from
-   `deploy/devnet/dealer.json`, the keepers' from `deploy/devnet/build-params.json`.
-7. Fill `deploy/phala/app.json` and run the app check (below); it must pass.
-8. **ETH**, **public**: remove the first-boot compose hash, one owner transaction
+8. Before the cut-over, `keeler attest-check` against every keeper compiled into the program (both
+   `keepers` in `build-params.json`), and fill `deploy/phala/app.json` and run the app check
+   (below); both must pass. Then `scripts/deploy-phala.sh --name keeler-devnet-2 --kms base
+   --publish` points the Worker at the CVM: the dealer's address from `deploy/devnet/dealer.json`,
+   the keepers' from `deploy/devnet/build-params.json`. That run repeats step 7's update with the
+   same compose first; whether the CLI then sends another `addComposeHash` (**ETH**) for a hash
+   already allowed has not been tried.
+9. **ETH**, **public**: remove the first-boot compose hash, one owner transaction
    `removeComposeHash(<first-boot hash>)` on the app contract (no script here sends it). Until then
    a CVM booted from the first-boot compose still gets the sealing key. The check counts hashes ever
    added, removed ones included, so `keys-app-compose.json` stays in `composes`.
 
 What follows from this:
 
-- A compose change needs the owner key and changes the pins: `addComposeHash` (step 6), the new
+- A compose change needs the owner key and changes the pins: `addComposeHash` (step 7), the new
   app-compose text in `deploy/phala/` and its file name in `app.json`'s `composes`, as well as the
   attestation pins ("A deploy that changes the compose").
 - A host migration: `allowAnyDevice` is false, so the CVM on another host gets no keys until the
@@ -307,43 +317,59 @@ What follows from this:
 
 ### The app check
 
-`scripts/check-dstack-app.sh <deploy/phala dir> [rpc url]` reads the chain at one head block and
-compares it with `<dir>/app.json`:
+`scripts/check-dstack-app.sh <deploy/phala dir> [rpc url]` reads the chain at one head block, which
+must be at most 10 minutes behind the runner's clock, and compares it with `<dir>/app.json`:
 
 ```json
-{"chain_id": 8453, "kms": "0x2f83…", "kms_from_block": 33267739, "app": "0x…",
+{"chain_id": 8453, "kms": "0x2f83…", "kms_implementation": "0x…",
+ "kms_created_block": 33267739, "kms_from_block": <at or before from_block>, "app": "0x…",
  "from_block": <the app's creation block>, "owner": "0x…", "implementation": "0x…",
  "allow_any_device": false, "require_tcb_up_to_date": false,
  "devices": ["<64 hex>"], "os_images": ["<64 hex>", ...],
  "composes": ["keys-app-compose.json", "app-compose.json"]}
 ```
 
-It requires the chain id; the app's `owner()`; its ERC-1967 implementation slot, and exactly one
-`Upgraded` event (the proxy's creation) naming the same implementation; `allowAnyDevice()` false
-and `requireTcbUpToDate()` as pinned; the devices ever added equal to `devices` and the compose
-hashes ever added equal to the SHA-256 of each file in `composes` (removed ones count in both, and
-none may be added twice); and the OS images the key manager ever allowed (`OsImageHashAdded`, and
-`EpochPolicyChanged` for the `os-image` policy, at any root epoch) equal to `os_images`. The app's
-logs are read from `from_block`, the key manager's from `kms_from_block`, and each range must hold
-the contract's `Initialized(1)` event, so a start block after the contract's creation fails. Any
-difference is one `FAIL` line and exit 1; so is a missing `app.json`. It prints the addresses,
-counts and hashes it read and nothing secret.
+`app` must equal the `app-id` event pinned in `<dir>/attestation.json`, so the pins are those of
+the CVM the attestation check checks. It requires the chain id; the key manager's ERC-1967
+implementation slot; exactly one `AppDeployedViaFactory` event of the key manager naming the app,
+at block `from_block` (the app's owner cannot forge a key manager event, so the app has no history
+before `from_block`); the app's `owner()`, its implementation slot and exactly one `Upgraded` event
+(the proxy's creation) naming the same implementation; `allowAnyDevice()` false and
+`requireTcbUpToDate()` as pinned; and the devices ever added equal to `devices` and the compose
+hashes ever added equal to the SHA-256 of each file in `composes` (removed ones count in both;
+adding one again is no change).
 
-The pins are first observed: after step 6, run the check with the values known (the app id from
-`deploy-phala.sh`, the owner key's address, the key manager's `appImplementation()`, the creation
-block) and each value on chain that is not pinned is printed in its `FAIL` line. Read each before
-pinning it: an owner, implementation, device, compose hash or OS image this repository cannot
-account for is what the check exists to catch.
+`os_images` is every OS image the key manager allowed at block `kms_from_block` or allowed since
+(`OsImageHashAdded`, and `EpochPolicyChanged` for the `os-image` policy at any root epoch); a
+removal never takes an image out, since one allowed while the keys existed could have opened
+them. The default, fast mode reads the key manager's logs from `kms_from_block` and fails on any
+image allowed since that is not pinned: the images pinned as allowed at `kms_from_block` are taken
+on trust. Full mode, `CHECK_DSTACK_FULL=1`, reads them from `kms_created_block` (which must hold the
+key manager's `Initialized(1)` event), replays every addition and removal before `kms_from_block`
+and requires the images allowed then plus those allowed since to equal `os_images` exactly: it
+proves the snapshot fast mode trusts. Run full mode once when the pins are made, and after any
+change to them.
+
+Any difference is one `FAIL` line and exit 1; so is a missing `app.json` or `attestation.json`. It
+prints the addresses, counts and hashes it read and nothing secret. It cannot detect an RPC that
+leaves a log out of a page it answers, and it reads logs up to the head, which is not final, so a
+reorganisation can change what it saw.
+
+The pins are first observed: after step 7, run the check with the values known (the app id from
+`deploy-phala.sh`, the owner key's address, the key manager's `appImplementation()` and its own
+implementation slot, the creation block) and each value on chain that is not pinned is printed in
+its `FAIL` line. Read each before pinning it: an owner, implementation, device, compose hash or OS
+image this repository cannot account for is what the check exists to catch.
 
 The RPC: the default, Tenderly's public Base gateway, serves logs of any age at 1,000 blocks per
-call; reading the key manager from its creation (block 33,267,739) was 31,513 calls on 2026-12-01
-(1,823 logs, 23 OS images ever added), which at the four calls a second it answered one client is
-over two hours. `CHECK_DSTACK_PAGE` sets the blocks per call for an RPC that allows more; each call is tried
-6 times (`CHECK_DSTACK_RETRIES`, default 5 retries) with a doubling delay (`CHECK_DSTACK_RETRY_DELAY`,
-default 3 s). On 2026-12-01 Base's own public RPC answered every `eth_getLogs` with "request limit
-reached", and PublicNode's served 50,000 blocks per call but only about the last 13.7 million
-blocks. `scripts/test-check-dstack-app.sh` runs the check
-against a stub RPC in CI.
+call. Full mode from the key manager's creation (block 33,267,739) was 31,513 calls on 2026-12-01
+(1,823 logs, 23 OS images ever added, 15 allowed then), which at the four calls a second it answered
+one client is over two hours. `CHECK_DSTACK_PAGE` sets the blocks per call for an RPC that allows
+more; each call is tried 6 times (`CHECK_DSTACK_RETRIES`, default 5 retries) with a doubling delay
+(`CHECK_DSTACK_RETRY_DELAY`, default 3 s). On 2026-12-01 Base's own public RPC answered every
+`eth_getLogs` with "request limit reached", and PublicNode's served 50,000 blocks per call but only
+about the last 13.7 million blocks. `scripts/test-check-dstack-app.sh` runs the check against a stub
+RPC in CI.
 
 ## When the live check fails
 
