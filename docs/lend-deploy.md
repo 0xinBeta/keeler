@@ -138,7 +138,13 @@ The files:
   in 5.2 s with 1,048 MiB peak memory and the swap take proof test in 5.1 s with 1,153 MiB (each
   time is the whole test, not the proof alone), which is why the CVM has 4 GB.
 - `deploy/phala/docker-compose.yml`: the two services, the image pinned by digest, a volume each for
-  `/data`, and the secrets as environment values.
+  `/data`, the guest agent's socket `/var/run/dstack.sock` (for the attestation route), and the
+  secrets as environment values.
+- `deploy/phala/app-compose.json` and `deploy/phala/attestation.json`: what `keeler attest-check`
+  compares an attestation with. The first is Phala's wrapper of the compose file, byte for byte as
+  the guest agent gives it; its SHA-256 is the compose hash. The second holds MRTD, RTMR0 to RTMR2,
+  the pinned RTMR3 event payloads (`app-id`, `os-image-hash`, `key-provider`, `storage-encrypted`)
+  and the accepted TCB statuses.
 - `scripts/deploy-phala.sh`: creates or updates the CVM, passes the secrets from the Keychain as
   encrypted environment values, checks that both `/health` routes answer and that the logs are not
   public, and with `--publish` points the Worker at the CVM. Its opening block lists what it hands
@@ -172,13 +178,38 @@ With the keepers remote:
 - A test price set from another machine stays: the CVM keepers have no control file and keep
   re-posting the price on chain until it is set back (`docs/lend-keeper.md`, "The test price").
 
+### A deploy that changes the compose
+
+A new image digest or any other change to `deploy/phala/docker-compose.yml` changes the compose
+hash, so the live check's attestation step fails until the pins follow. On a branch, in order:
+
+1. `gh workflow disable live.yml`.
+2. `scripts/deploy-phala.sh` (it prints the compose hash).
+3. From the operator's machine, with the HTTP key, read one keeper's
+   `/lend/attestation?nonce=<64 hex>` directly from its gateway URL, before the Worker serves it:
+   first check that neither `appCompose` nor `vmConfig` contains any Keychain value the script
+   passes in, then read both texts. Stop if they hold anything that should not be public.
+4. Deploy the Worker.
+5. Write `appCompose` to `deploy/phala/app-compose.json` exactly (no added newline), and fill
+   `deploy/phala/attestation.json` from the values `keeler attest-check` prints on a GitHub runner
+   (`gh workflow run live.yml --ref <branch> -f issue=false`) and those the derivation prints.
+6. The derivation (`attest-derive.yml`) must pass on the pull request, which runs it because it
+   changes `deploy/phala`; `gh workflow run attest-derive.yml --ref <branch>` runs it again.
+7. `gh workflow run live.yml --ref <branch> -f issue=false` passes; `gh workflow enable live.yml`;
+   merge.
+
+The pins are only as good as the derivation run that backs them: a value copied from a quote that
+`attest-derive.yml` did not derive says only that the CVM has not changed since.
+
 ## When the live check fails
 
 `.github/workflows/live.yml` runs `scripts/check-live.sh` against the live site at 7, 22, 37 and 52
-minutes past each hour, and on `gh workflow run live.yml`. A failed run opens one issue labelled
-`live-check`, assigned to and mentioning the repository owner, with the script's lines, and locks
-its conversation so only people with write access can comment. Later failed runs leave it open, and
-the first passing run comments and closes it. Only issues the workflow opened count: closing the
+minutes past each hour, and on `gh workflow run live.yml`, then `keeler attest-check` from the image
+`deploy/phala/docker-compose.yml` names, against `deploy/phala`. A failed run (either step) opens one
+issue labelled `live-check`, assigned to and mentioning the repository owner, with both steps' lines,
+and locks its conversation so only people with write access can comment. Later failed runs leave it
+open, and the first passing run comments and closes it. A manual run with `-f issue=false` leaves
+the issue alone. Only issues the workflow opened count: closing the
 issue by hand during an outage makes the next failing run open a new one.
 
 The job itself fails too, so GitHub also sends its failed-workflow notification, on every failing
@@ -237,6 +268,32 @@ up to four times, 30 s apart, before its `FAIL` line, which ends with the Worker
   or the Worker did not answer the runner within 30 s (it gives up on each keeper after 10 s, so
   dead keepers give the 502 line above instead).
 
+### When the attestation step fails
+
+The attestation step's lines come from `keeler attest-check`, one per check per keeper. What a
+failure means, by cause:
+
+- The compose hash changed after a deploy: the `compose-hash` check fails against
+  `deploy/phala/app-compose.json`. Expected after any deploy that changes the compose; follow "A
+  deploy that changes the compose". If no deploy happened, the CVM runs something this repository
+  does not describe: find out why before changing any pin.
+- `key-provider` changed: Phala rotated its key manager's root (it did on 2026-11-20). Confirm the
+  rotation with Phala, then update the pin from a run whose other checks pass. The pin records
+  which key manager it is; it protects nothing.
+- A TCB status not listed in `attestation.json`: Intel's assessment of the host's platform changed.
+  The checker prints the status and the advisory ids; add the status only after reading them.
+- MRTD or RTMR0 to RTMR2 changed with no deploy: the OS image or the VM's configuration changed on
+  Phala's side. Run `attest-derive.yml`; pin only what it derives.
+- Intel's service unreachable: the quote cannot be checked without collateral from
+  `api.trustedservices.intel.com`, so the quote check fails and nothing is known about the CVM
+  either way. Rerun later.
+- The keeper answers 503: `busy; try again shortly` is another attestation in flight (the checker
+  retries three times, 5 s apart); `the attestation service did not answer` is the guest agent's
+  socket, which is missing from the compose or not answering; `Lending is starting up` is a keeper
+  still starting.
+
+The pins are only as good as the derivation run that backs them.
+
 ### What to do
 
 - Before replacing the Helius key, look at the Helius dashboard: a new key does not fix an
@@ -257,7 +314,8 @@ up to four times, 30 s apart, before its `FAIL` line, which ends with the Worker
   `phala ps --cvm-id keeler-devnet` lists the containers and `phala logs --cvm-id keeler-devnet
   --tail 200 <container>` prints one's log (the CLI marks `logs` unstable).
 - A deploy to the CVM restarts both keepers, so the check fails for some minutes around it:
-  `gh workflow disable live.yml` before, `gh workflow enable live.yml` after.
+  `gh workflow disable live.yml` before, `gh workflow enable live.yml` after. A deploy that changes
+  the compose also changes the pins: "A deploy that changes the compose".
 - After a fix, `gh workflow run live.yml` checks at once and closes the issue; otherwise it closes
   at the next scheduled run.
 

@@ -49,21 +49,70 @@ Built with Claude Code.
 ## Where it runs
 
 On devnet the dealer, which hosts the primary keeper, and the standby keeper run as two containers
-in one Phala Cloud CVM (Intel TDX), deployed on 2026-11-26 by `scripts/deploy-phala.sh` from
-`deploy/phala/docker-compose.yml` (`docs/lend-deploy.md`, "On Phala Cloud").
+in one Phala Cloud CVM (Intel TDX, OS image `dstack-0.6.5`), deployed on 2026-11-26 and updated on
+TBD-AT-SHIP by `scripts/deploy-phala.sh` from `deploy/phala/docker-compose.yml`
+(`docs/lend-deploy.md`, "On Phala Cloud").
 
 - App id: `e9682954e48a61d39c561952f52116c4bd6270c0`
-- Image: `ghcr.io/0xinbeta/keeler-keeper@sha256:c6024394deddceffa1854b3acad7adf6fa56a94007fdab7c8b7f79d1dd6c0c7c`,
-  built from commit `25ba878` by run 45856775945 of the "Keeper image" workflow
-- Compose hash, as the Phala API reports it:
-  `7d6b96eaab71b28fc54b14f0b378abaaa5d31031a6d5aa282cd699c26687a45f`
+- Image: `ghcr.io/0xinbeta/keeler-keeper@sha256:TBD-AT-SHIP`, built from commit `TBD-AT-SHIP` by run
+  TBD-AT-SHIP of the "Keeper image" workflow
+- Compose hash: `TBD-AT-SHIP`, the SHA-256 of `deploy/phala/app-compose.json`
 
-A reader cannot yet verify this from outside: these are the operator's statements. The keys in the
-CVM are the existing devnet keys, made outside it and known to the operator, and the Helius API key
-passed in is `keeler-helius-api-key`, the item `docs/mainnet-runbook.md` also names; the key manager
-is Phala's; nothing checks an attestation of the CVM: not the page, not the Worker, not a command in
-this repository. None of the properties of the enclave proposal in `docs/threat-model.md` hold for
-it.
+Each keeper answers an attestation through the site (`/api/lend/attestation`, `docs/lend-api.md`),
+and `keeler attest-check` checks it against the values pinned in `deploy/phala`. For each keeper
+address compiled into the lend program, a passing check establishes:
+
+- an Intel TDX quote that verifies against Intel's root with collateral fetched from Intel, from a
+  TD not in debug mode, made for the checker's own nonce, with a TCB status listed in
+  `deploy/phala/attestation.json`;
+- its MRTD and RTMR0 to RTMR2 equal the pinned ones, which dstack's own verifier derived from the OS
+  image and the VM's configuration (`.github/workflows/attest-derive.yml`, run TBD-AT-SHIP);
+- its RTMR3 event log replays to the quote, and its `app-id`, `os-image-hash`, `key-provider` and
+  `storage-encrypted` events equal the pinned ones;
+- its `compose-hash` event is the SHA-256 of `deploy/phala/app-compose.json`, which embeds
+  `deploy/phala/docker-compose.yml` byte for byte, image digests included;
+- its report data binds that keeper address, the program id and the pool viewing key, and that
+  keeper's key signs it.
+
+So: an instance running the published image holds that keeper key now. It does not establish:
+
+- that only the enclave knows the keys: they are the existing devnet keys, made on the operator's
+  machine and passed in as encrypted environment values, and the operator still knows them;
+- that requests reach only the attested instance: they are not encrypted to it, so Phala's gateway,
+  which ends TLS, and the Worker read them in clear;
+- anything about Phala's key manager (`--kms phala`), whose policy decides who receives the keys
+  that open the encrypted environment values; the `key-provider` pin records which key manager it
+  is and protects nothing;
+- anything in the page: the page checks no attestation, a reader runs the check;
+- that the TD that attested is the one answering `/api/lend/*`, or the only holder of the key: the
+  Worker chooses the backend, and the operator knows the key;
+- that the image was built from this repository: that rests on the log of the workflow run that
+  built and pushed it, not on a reproducible build.
+
+The Helius API key passed in is `keeler-helius-api-key`, the item `docs/mainnet-runbook.md` also
+names. The other properties of the enclave proposal in `docs/threat-model.md` do not hold yet.
+
+### Check the attestation yourself
+
+From a checkout, with Docker, the published image:
+
+```sh
+docker run --rm -v "$PWD/deploy/phala:/pins:ro" \
+  ghcr.io/0xinbeta/keeler-keeper@sha256:TBD-AT-SHIP \
+  attest-check https://keeler.xterminbeta.workers.dev /pins
+```
+
+Or a binary built with the devnet build parameters (a plain `cargo build` compiles fixture values):
+
+```sh
+scripts/build-keeper.sh deploy/devnet/build-params.json <target dir>
+<target dir>/release/keeler attest-check https://keeler.xterminbeta.workers.dev deploy/phala
+```
+
+Either prints the compiled program id and keeper set, then one line per check per keeper, and exits
+non-zero when one fails; it needs Intel's PCS (`api.trustedservices.intel.com`) reachable.
+`deploy/phala/app-compose.json` is what the CVM was told to run: read it, the pre-launch script in
+particular, which runs as root with the guest agent's socket and the decrypted environment.
 
 ## Architecture
 
@@ -277,18 +326,26 @@ circuit and lend SDK native tests, and the web and Worker type checks and unit t
 run the Mollusk tests, the local-network tests, the two end-to-end tests or the mock browser suite:
 those are `.github/workflows/slow.yml`, run by hand, which gates nothing. Nothing in CI runs the
 page against a real local keeper or reaches devnet or mainnet. CI also runs `shellcheck` on the
-live check's scripts and `scripts/test-check-live.sh`, which runs the check against a local stub
-of the site.
+live check's and the derivation's scripts, `scripts/test-check-live.sh`, which runs the check
+against a local stub of the site, and `scripts/test-derive-measurements.sh`, which runs the
+derivation against a stub site and a stub verifier.
 
 The live check (`.github/workflows/live.yml`, `scripts/check-live.sh`) is the only monitoring of
 the live devnet service: every 15 minutes, through the site's public API, it checks that the page
 loads, `/api/config` reports devnet and no `PAUSED`, `/api/lend/pools` answers with figures from
 the last 20 minutes, each keeper holds at least 0.05 SOL (read through the Worker's RPC, so a
-refused Helius key fails it too) and the test price was posted in the last 3 minutes; it cannot see
+refused Helius key fails it too) and the test price was posted in the last 3 minutes; then it runs
+`keeler attest-check` from the image the compose names against `deploy/phala`; it cannot see
 one keeper down while the other answers, the dealer's quotes or `LEND_PAUSED`, and GitHub may start
 scheduled runs late, skip them, or disable the schedule after 60 days without repository activity.
 A failed run opens one issue labelled `live-check` that mentions the owner, and the first passing
 run closes it (`docs/lend-deploy.md`, "When the live check fails").
+
+The derivation workflow (`.github/workflows/attest-derive.yml`, `scripts/derive-measurements.sh`)
+runs by hand and on pull requests that change `deploy/phala`: it gives one keeper's quote, event log
+and VM configuration to dstack's verifier (`ghcr.io/dstack-tee/dstack-verifier` 0.6.5, pinned by
+digest), which recomputes MRTD and RTMR0 to RTMR2 from the OS image, and fails unless they and the
+`os-image-hash` equal `deploy/phala/attestation.json`.
 
 The keeper image workflow (`.github/workflows/image.yml`) runs on pull requests that touch
 `Dockerfile`, `deploy/` or the workflow, and by hand. It builds the keeper with
