@@ -18,6 +18,7 @@ network peer, so the Helius key and the dealer key never reach the browser.
 | `/api/lend/account` | POST | Keeper `POST /lend/account`: signed fields and `tickets` |
 | `/api/lend/ticket` | POST | Keeper `POST /lend/ticket`. Not affected by `PAUSED`; see `LEND_PAUSED` |
 | `/api/lend/build` | POST | Keeper `POST /lend/build` (30 s). Not affected by `PAUSED`; see `LEND_PAUSED` |
+| `/api/lend/attestation` | GET | `?keeper=<base58>&nonce=<64 lowercase hex>`, exactly these two: the named keeper's `GET /lend/attestation?nonce=` (30 s, no failover). Not affected by `PAUSED` or `LEND_PAUSED`; see "Lending" below |
 | everything else | | Static files. HTML gets the CSP, `nosniff` and `no-referrer`; `/assets/*-<hash>.*` is cached for a year |
 
 Allowed RPC methods: `getAccountInfo getMultipleAccounts getProgramAccounts getLatestBlockhash
@@ -85,7 +86,13 @@ amounts and ids are decimal strings that fit a u64, `timestamp`, `expiry`, `now`
 whole seconds, `vault` is 0 to 65535. The Worker forwards only the checked fields, and returns
 only a reply of exactly the shape below; anything else is a 502. A keeper 4xx with
 `{"error": "<text>"}` is passed through (text cut to 200 characters). Bodies and replies are
-capped at 16 KiB. Timeout 30 s for `build`, 10 s for the rest.
+capped at 16 KiB. Timeout 30 s for `build`, 10 s for the rest. `attestation` differs: replies are
+capped at 160 KiB, the timeout is 30 s, and it goes only to the keeper its `keeper` names (404 when
+no configured keeper has that address), never to another. The client limit is charged before the
+query is checked, the global limit after. A 200 must have exactly the fields of the keeper's reply,
+within their sizes, and name the keeper asked, else 502. A keeper 400, 404 or 503 with
+`{"error"}` passes through (text cut to 200 characters); a 503 `{"starting"}` becomes 503 "Lending
+is starting up"; no answer, or anything else, is a 502.
 
 Signed fields, on `ticket`, `build` and `account`: `wallet` (base58), `nonce` (32 lowercase hex),
 `timestamp`, `sessionKey` (base58, the browser's session key), `sessionExpiry` (unix seconds),
@@ -142,6 +149,8 @@ constant key for everyone. These are settings: tune them to your Helius plan. A 
 | `LEND_TICKET_LIMIT` | 10 | client | `/api/lend/ticket` |
 | `LEND_TICKET_GLOBAL_LIMIT` | 60 | global | `/api/lend/ticket` for `supply` and `deposit`; a `repay` ticket is never charged here |
 | `LEND_BUILD_LIMIT` | 6 | client | `/api/lend/build` (each is two keeper proofs) |
+| `LEND_ATTEST_LIMIT` | 6 | client | `/api/lend/attestation` |
+| `LEND_ATTEST_GLOBAL_LIMIT` | 30 | global | `/api/lend/attestation`, charged after the query passed and the keeper was found |
 
 The client limit is checked first. A global limit is charged only after the request passed
 every check (method, path, size, content type, shape, and for lending both signatures), so

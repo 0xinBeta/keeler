@@ -207,7 +207,16 @@ Errors, each `{"error": ...}`: 400 `bad nonce` (missing, not 64 lowercase hex, o
 parameter after it); 404 `this keeper has no attestation` (no `lend.attestation`); 503
 `busy; try again shortly` while another attestation is in flight (one at a time per keeper);
 503 `the attestation service did not answer` when the socket is missing, refuses, answers anything
-but a 200, a chunked or over-1-MiB reply, or takes over 20 s for both calls together.
+but a 200, a chunked or over-1-MiB reply, or takes over 20 s for both calls together. The 20 s
+bound covers the exchange once a connection is made; connecting to the socket has no timeout, so a
+guest agent that stops accepting connections holds the one attestation slot (every later request
+answers `busy`) until the keeper restarts.
+
+The Worker's `/api/lend/attestation` asks only the keeper named, with no failover, and maps its
+answer: a 200 of the shape above naming that keeper is relayed; a 400, 404 or 503 with
+`{"error": ...}` passes through (text cut to 200 characters); a 503 `{"starting"}` becomes 503
+"Lending is starting up. Try again in a minute."; no answer, a reply over 160 KiB or anything else
+is a 502. Unlike the other routes, a keeper's 503 `{"error"}` here is not turned into a 502.
 
 ## Intents
 
@@ -260,7 +269,8 @@ next keeper of `LEND_KEEPERS` (up to four, in order); when none is left and the 
 `starting`, it answers 503 "Lending is starting up. Try again in a minute.", otherwise 502. Keeper
 URLs must be `https://` unless `NETWORK` is `local`; `NETWORK` takes only `local`, `devnet` or
 `mainnet`. A live keeper's own 5xx with
-`{"error": ...}` is its answer: it is not retried and reaches the page as a 502.
+`{"error": ...}` is its answer: it is not retried and reaches the page as a 502, except on
+`/api/lend/attestation`, which passes a 503 `{"error"}` through ("Attestation").
 
 ## Layouts the page checks
 

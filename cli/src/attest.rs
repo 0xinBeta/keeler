@@ -27,9 +27,13 @@ const AGENT_DEADLINE: Duration = Duration::from_secs(20);
 const AGENT_POLL: Duration = Duration::from_secs(1);
 const MAX_AGENT_REPLY: usize = 1 << 20;
 const RUNTIME_EVENT: u32 = 0x0800_0001;
-const REQUIRED_PINS: [&str; 3] = ["app-id", "os-image-hash", "key-provider"];
+const REQUIRED_PINS: [&str; 4] = [
+    "app-id",
+    "os-image-hash",
+    "key-provider",
+    "storage-encrypted",
+];
 const RETRIES: u32 = 3;
-const RETRY_WAIT: Duration = Duration::from_secs(5);
 
 /// `lend.attestation`: where the keeper's evidence comes from.
 #[derive(Clone, Deserialize)]
@@ -76,11 +80,9 @@ fn agent_request(method: &str, path: &str, body: &str) -> String {
     )
 }
 
-/// The body of a 200 reply, once `reply` holds all of it; `closed`: the peer
-/// has sent everything it will.
-fn agent_body(reply: &[u8], closed: bool) -> Result<Option<&[u8]>> {
+fn complete_200_body(reply: &[u8], peer_closed: bool) -> Result<Option<&[u8]>> {
     let Some(end) = reply.windows(4).position(|w| w == b"\r\n\r\n") else {
-        ensure!(!closed, "the guest agent's reply has no head");
+        ensure!(!peer_closed, "the guest agent's reply has no head");
         return Ok(None);
     };
     let head = std::str::from_utf8(&reply[..end])?;
@@ -102,8 +104,8 @@ fn agent_body(reply: &[u8], closed: bool) -> Result<Option<&[u8]>> {
     let body = &reply[end + 4..];
     match length {
         Some(n) if body.len() >= n => Ok(Some(&body[..n])),
-        Some(_) if closed => bail!("the guest agent's reply is cut short"),
-        None if closed => Ok(Some(body)),
+        Some(_) if peer_closed => bail!("the guest agent's reply is cut short"),
+        None if peer_closed => Ok(Some(body)),
         _ => Ok(None),
     }
 }
@@ -116,7 +118,7 @@ fn agent(socket: &Path, request: &str, until: Instant) -> Result<Vec<u8>> {
     };
     let mut s = UnixStream::connect(socket)?;
     s.set_write_timeout(Some(left()?))?;
-    s.set_read_timeout(Some(AGENT_POLL))?;
+    s.set_read_timeout(Some(left()?.min(AGENT_POLL)))?;
     s.write_all(request.as_bytes())?;
     let mut reply = Vec::new();
     let mut buf = [0; 16 * 1024];
@@ -131,7 +133,7 @@ fn agent(socket: &Path, request: &str, until: Instant) -> Result<Vec<u8>> {
             reply.len() <= MAX_AGENT_REPLY,
             "the guest agent's reply is over 1 MiB"
         );
-        if let Some(body) = agent_body(&reply, n == 0)? {
+        if let Some(body) = complete_200_body(&reply, n == 0)? {
             return Ok(body.to_vec());
         }
     }
@@ -302,8 +304,7 @@ fn extend(rtmr: &[u8; 48], digest: &[u8; 48]) -> [u8; 48] {
 
 type Events = Vec<(String, Vec<u8>)>;
 
-/// RTMR3 replayed from the event log's register-3 entries, and those events.
-fn replay(log: &str) -> Result<([u8; 48], Events), String> {
+fn replay_rtmr3(log: &str) -> Result<([u8; 48], Events), String> {
     let entries: Vec<Value> =
         serde_json::from_str(log).map_err(|e| format!("the event log is not a JSON array: {e}"))?;
     let mut rtmr = [0; 48];
@@ -382,7 +383,7 @@ pub fn check(asked: &Address, nonce: &[u8; 32], r: &Reply, m: &Measured, pins: &
     ] {
         line(name, to_hex(got) == *want, to_hex(got));
     }
-    let events = match replay(&r.event_log) {
+    let events = match replay_rtmr3(&r.event_log) {
         Ok((rtmr3, events)) => {
             line("rtmr3", rtmr3 == m.rtmr[3], to_hex(&m.rtmr[3]));
             events
@@ -424,8 +425,7 @@ pub fn check(asked: &Address, nonce: &[u8; 32], r: &Reply, m: &Measured, pins: &
     out
 }
 
-/// Verifies `quote` with collateral from Intel's PCS at the local clock.
-fn verify_quote(quote: &[u8]) -> Result<Measured> {
+fn verify_quote_with_intel_pcs_now(quote: &[u8]) -> Result<Measured> {
     use dcap_qvl::collateral::{CollateralClient, INTEL_PCS_URL};
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -448,6 +448,14 @@ fn verify_quote(quote: &[u8]) -> Result<Measured> {
     })
 }
 
+fn retry_wait(status: reqwest::StatusCode) -> Option<Duration> {
+    match status {
+        reqwest::StatusCode::TOO_MANY_REQUESTS => Some(Duration::from_secs(20)),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => Some(Duration::from_secs(5)),
+        _ => None,
+    }
+}
+
 fn fetch(
     client: &reqwest::blocking::Client,
     site: &str,
@@ -463,9 +471,9 @@ fn fetch(
     loop {
         let r = client.get(&url).send()?;
         let status = r.status();
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && retries < RETRIES {
+        if let Some(wait) = retry_wait(status).filter(|_| retries < RETRIES) {
             retries += 1;
-            std::thread::sleep(RETRY_WAIT);
+            std::thread::sleep(wait);
             continue;
         }
         let text = r.text()?;
@@ -492,17 +500,25 @@ pub fn check_site(site: &str, dir: &Path) -> Result<()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()?;
+    check_each(keeler_lend::KEEPERS, |keeper, nonce| {
+        let r = fetch(&client, site, keeper, nonce)?;
+        let quote = lower_hex(&r.quote).context("the quote is not lowercase hex")?;
+        let m = verify_quote_with_intel_pcs_now(&quote).context("quote verification")?;
+        let mut lines = vec![("quote".to_owned(), true, "verified".to_owned())];
+        lines.extend(check(keeper, nonce, &r, &m, &pins));
+        Ok(lines)
+    })
+}
+
+fn check_each(
+    keepers: &[Address],
+    mut check_one: impl FnMut(&Address, &[u8; 32]) -> Result<Vec<Line>>,
+) -> Result<()> {
     let mut failed = 0;
-    for keeper in keeler_lend::KEEPERS {
+    for keeper in keepers {
         let mut nonce = [0; 32];
         getrandom::getrandom(&mut nonce).map_err(|e| anyhow!("randomness: {e}"))?;
-        let lines = fetch(&client, site, keeper, &nonce).and_then(|r| {
-            let quote = lower_hex(&r.quote).context("the quote is not lowercase hex")?;
-            let m = verify_quote(&quote).context("quote verification")?;
-            let mut lines = vec![("quote".to_owned(), true, "verified".to_owned())];
-            lines.extend(check(keeper, &nonce, &r, &m, &pins));
-            Ok(lines)
-        });
+        let lines = check_one(keeper, &nonce);
         let lines = lines.unwrap_or_else(|e| vec![("quote".to_owned(), false, format!("{e:#}"))]);
         for (name, ok, value) in lines {
             println!(
@@ -542,20 +558,113 @@ mod tests {
     #[test]
     fn agent_replies_need_a_200_and_no_chunks() {
         let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra";
-        assert_eq!(agent_body(ok, false).unwrap(), Some(&b"{}"[..]));
+        assert_eq!(complete_200_body(ok, false).unwrap(), Some(&b"{}"[..]));
         let open = b"HTTP/1.1 200 OK\r\n\r\n{\"a\"";
-        assert_eq!(agent_body(open, false).unwrap(), None);
-        assert_eq!(agent_body(open, true).unwrap(), Some(&b"{\"a\""[..]));
+        assert_eq!(complete_200_body(open, false).unwrap(), None);
+        assert_eq!(complete_200_body(open, true).unwrap(), Some(&b"{\"a\""[..]));
         let short = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}";
-        assert_eq!(agent_body(short, false).unwrap(), None);
-        assert!(agent_body(short, true).is_err());
-        assert!(agent_body(
+        assert_eq!(complete_200_body(short, false).unwrap(), None);
+        assert!(complete_200_body(short, true).is_err());
+        assert!(complete_200_body(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
             false
         )
         .is_err());
-        assert!(agent_body(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n", false).is_err());
-        assert!(agent_body(b"HTTP/1.1 200 OK", true).is_err());
+        assert!(
+            complete_200_body(b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n", false).is_err()
+        );
+        assert!(complete_200_body(b"HTTP/1.1 200 OK", true).is_err());
+    }
+
+    fn stub_agent(name: &str, reply: Vec<u8>) -> PathBuf {
+        let socket =
+            std::env::temp_dir().join(format!("keeler-attest-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.write_all(&reply);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+        socket
+    }
+
+    #[test]
+    fn a_silent_agent_errors_at_the_deadline() {
+        let socket = stub_agent("silent", Vec::new());
+        let start = Instant::now();
+        let e = agent(
+            &socket,
+            "GET /Info HTTP/1.1\r\n\r\n",
+            start + Duration::from_millis(300),
+        );
+        let took = start.elapsed();
+        assert!(e.is_err());
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_millis(900),
+            "{took:?}"
+        );
+        std::fs::remove_file(&socket).unwrap();
+    }
+
+    #[test]
+    fn an_agent_reply_over_the_cap_is_refused() {
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            2 * MAX_AGENT_REPLY
+        )
+        .into_bytes();
+        reply.resize(2 * MAX_AGENT_REPLY, b'x');
+        let socket = stub_agent("big", reply);
+        let e = agent(
+            &socket,
+            "GET /Info HTTP/1.1\r\n\r\n",
+            Instant::now() + AGENT_DEADLINE,
+        );
+        assert!(format!("{:#}", e.unwrap_err()).contains("over 1 MiB"));
+        std::fs::remove_file(&socket).unwrap();
+    }
+
+    #[test]
+    fn any_failed_line_fails_the_check() {
+        let keepers = [
+            Address::new_from_array([1; 32]),
+            Address::new_from_array([2; 32]),
+        ];
+        let line = |ok| ("x".to_owned(), ok, String::new());
+        assert!(check_each(&keepers, |_, _| Ok(vec![line(true), line(true)])).is_ok());
+        assert!(check_each(&keepers, |k, _| Ok(vec![
+            line(true),
+            line(*k != keepers[1])
+        ]))
+        .is_err());
+        assert!(check_each(&keepers, |k, _| if *k == keepers[0] {
+            bail!("down")
+        } else {
+            Ok(vec![line(true)])
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn the_checker_retries_429_and_503_only() {
+        use reqwest::StatusCode;
+        assert_eq!(
+            retry_wait(StatusCode::TOO_MANY_REQUESTS),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            retry_wait(StatusCode::SERVICE_UNAVAILABLE),
+            Some(Duration::from_secs(5))
+        );
+        for s in [
+            StatusCode::OK,
+            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
+            StatusCode::BAD_GATEWAY,
+        ] {
+            assert_eq!(retry_wait(s), None);
+        }
     }
 
     const COMPOSE: &str = "services:\n  keeper:\n    image: keeler\n";
@@ -822,9 +931,16 @@ mod tests {
         let mut v = good.clone();
         v["mrtd"] = json!("");
         assert!(load(&v).is_err());
-        let mut v = good.clone();
-        v["events"].as_object_mut().unwrap().remove("key-provider");
-        assert!(load(&v).is_err());
+        for pin in [
+            "app-id",
+            "os-image-hash",
+            "key-provider",
+            "storage-encrypted",
+        ] {
+            let mut v = good.clone();
+            v["events"].as_object_mut().unwrap().remove(pin);
+            assert!(load(&v).is_err(), "{pin}");
+        }
         let mut v = good.clone();
         v["tcb_status"] = json!([]);
         assert!(load(&v).is_err());

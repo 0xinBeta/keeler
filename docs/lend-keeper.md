@@ -109,7 +109,7 @@ not that feature, are what make it a mainnet keeper.
 | `state_file` | Default `~/.local/state/keeler/keeper-<keeper pubkey>.json`. A leading `~/` here and in `pause_file` is the home directory |
 | `pause_file` | While this file exists: no new supply tickets or fills, no deposit tickets or fills that open a position, no borrowing |
 | `price` | `test`: the vault's test price account (local networks, devnet). `pyth`: the vault's Pyth `PriceUpdateV2` account compiled into the program |
-| `attestation` | Optional, `{"dstack": "<socket path>"}`: the dstack guest agent's unix socket (`/var/run/dstack.sock` in a dstack CVM), from which `/lend/attestation` gets a TDX quote (`docs/lend-api.md`, "Attestation"). Without it the route answers 404. Nothing reads the socket until a request comes, so a missing or unreadable socket only makes the route answer 503 |
+| `attestation` | Optional, `{"dstack": "<socket path>"}`: the dstack guest agent's unix socket (`/var/run/dstack.sock` in a dstack CVM), from which `/lend/attestation` gets a TDX quote (`docs/lend-api.md`, "Attestation"). Without it the route answers 404. Nothing reads the socket until a request comes, so a missing or unreadable socket only makes the route answer 503. The 20 s bound covers the exchange once connected; connecting has no timeout, so a guest agent that stops accepting connections holds the one attestation slot (later requests answer 503 `busy`) until the keeper restarts |
 | `price_refresh_secs` | `price: "test"` only: how often the keeper re-posts the test price (5 to 80, default 45; the program refuses a price older than 90 s, the keeper's own draws one older than 65 s) |
 | `limits.max_pool_size` | Most the pool may hold: supply plus open supply tickets, checked at the ticket and again at the fill (a supply that no longer fits waits out its expiry and is refunded) |
 | `limits.max_supply_per_wallet` | Most one wallet may have supplied: its receipts' value plus its open supply tickets |
@@ -182,10 +182,13 @@ balance is under the largest position's debt.
 ### `keeler attest-check`
 
 `keeler attest-check <site url> <dir>` reads `attestation.json`, `app-compose.json` and
-`docker-compose.yml` from `<dir>` (`deploy/phala` for the devnet CVM), prints the program id, keeper
+`docker-compose.yml` from `<dir>` (`deploy/phala` for the devnet CVM; `attestation.json` and
+`app-compose.json` are not committed yet and come with the Phala deployment change, and the checker
+refuses a directory without them), prints the program id, keeper
 set and pool viewing key the binary was compiled with, then for each keeper of that set draws a
-32-byte nonce, asks `<site>/api/lend/attestation?keeper=<address>&nonce=<hex>` (a 503 is retried
-three times, 5 s apart) and prints one line per check, `<keeper> <check>: ok|FAIL <value read>`. It
+32-byte nonce, asks `<site>/api/lend/attestation?keeper=<address>&nonce=<hex>` (a 429, as from the
+Worker's limit of 30 a minute shared by everyone, is retried after 20 s and a 503 after 5 s, three
+retries in all) and prints one line per check, `<keeper> <check>: ok|FAIL <value read>`. It
 exits non-zero when any check fails. A plain `cargo build` compiles fixture values, so build it with
 `scripts/build-keeper.sh deploy/devnet/build-params.json <target dir>`, or run the published image.
 
@@ -202,8 +205,8 @@ exits non-zero when any check fails. A plain `cargo build` compiles fixture valu
   name ‖ ":" ‖ payload)` and `rtmr3 = SHA-384(rtmr3 ‖ digest)` from 48 zero bytes, equal the quote's.
   The replay refuses another event type, a name with ":", a stated digest that is not the payload's,
   an entry with `"version"` other than 1, any entry after `system-ready`, and a log without one.
-- Each event `attestation.json` pins in `events` (name to payload hex; `app-id`, `os-image-hash` and
-  `key-provider` are required) appears exactly once with that payload. `instance-id` is printed.
+- Each event `attestation.json` pins in `events` (name to payload hex; `app-id`, `os-image-hash`,
+  `key-provider` and `storage-encrypted` are required) appears exactly once with that payload. `instance-id` is printed.
 - `app-compose`: the reply's `appCompose` is byte for byte `app-compose.json`; `compose-hash`: the
   `compose-hash` event appears once and is its SHA-256; `docker-compose`: its `docker_compose_file`
   is byte for byte `docker-compose.yml`.

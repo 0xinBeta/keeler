@@ -288,7 +288,8 @@ after it. References are at the end of the section.
 - The check: the platform's evidence checks (below), the binding recomputed from the caller's
   nonce and the compiled program id, `KEEPERS` and `POOL_VIEWING`, the `keeper` field against the
   keeper asked, the keeper signature against `KEEPERS`, and the measurements against the values
-  pinned in this repository, `deploy/phala/attestation.json`, where dstack's verifier derives
+  pinned in this repository, `deploy/phala/attestation.json` (committed with the Phala deployment
+  change, not yet), where dstack's verifier derives
   them (below). `keeler attest-check <site url> <deploy/phala directory>` makes this check for
   version 1. The same check in the page, with lending hidden when it fails as it is today for an
   unknown keeper, is a proposal that comes with version 2.
@@ -370,13 +371,15 @@ after it. References are at the end of the section.
   (`dstack/verifier/README.md`) derives them from the image it downloads by `os_image_hash` and
   the quote's `vm_config`, and compares them with the quote. The repository pins MRTD, RTMR0 to
   RTMR2, the `app-id`, `os-image-hash`, `key-provider` and `storage-encrypted` events and the
-  accepted TCB statuses in `deploy/phala/attestation.json`; `keeler attest-check` compares the
+  accepted TCB statuses in `deploy/phala/attestation.json`, which comes with the Phala deployment
+  change and is not committed yet; `keeler attest-check` refuses to run without it and compares the
   quote with that file. The `key-provider` pin records which key manager released the keys,
   Phala's own today; it protects nothing. dstack's `make os-repro-check` builds the OS twice and
   compares the archives, which is dstack's own check, not an independent rebuild; the keeper
   image's reproducibility is ours to show, as on Nitro.
 - `compose-hash` is the SHA-256 of the `app-compose.json` text. The repository commits that text,
-  `deploy/phala/app-compose.json`, byte for byte, rather than a hash of it: it holds the
+  `deploy/phala/app-compose.json` (with the Phala deployment change, not yet committed), byte for
+  byte, rather than a hash of it: it holds the
   pre-launch script, which runs as root with the guest agent's socket and the decrypted
   environment, and a reader should read it. The check requires the reply's `appCompose` to equal
   that file, its SHA-256 to equal the `compose-hash` event, and its `docker_compose_file` to equal

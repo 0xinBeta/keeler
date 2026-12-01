@@ -1041,7 +1041,7 @@ describe("/api/lend/*", () => {
         Response.json({ ...ATTEST, vmConfig: "" }),
         Response.json({ ...ATTEST, signature: "ab" }),
         Response.json({ ...ATTEST, extra: 1 }),
-        new Response(JSON.stringify({ ...ATTEST, pad: "x".repeat(160 * 1024) })),
+        new Response(JSON.stringify(ATTEST) + " ".repeat(160 * 1024)),
         new Response("not json"),
       ];
       for (const reply of cases) {

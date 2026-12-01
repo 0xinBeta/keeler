@@ -2099,8 +2099,9 @@ impl<'a, L: Ledger> Keeper<'a, L> {
             return refuse(404, "this keeper has no attestation");
         };
         let Some(nonce) = url
-            .split_once("?nonce=")
-            .and_then(|(_, n)| hex_bytes::<32>(n))
+            .split_once('?')
+            .and_then(|(_, q)| q.strip_prefix("nonce="))
+            .and_then(hex_bytes::<32>)
         else {
             return refuse(400, "bad nonce");
         };

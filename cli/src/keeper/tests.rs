@@ -2837,6 +2837,16 @@ fn the_attestation_route_relays_the_guest_agent() {
         assert_eq!(attest(&k, bad), (400, json!({ "error": "bad nonce" })));
     }
     assert_eq!(k.http("GET", "/lend/attestation", b"", false).0, 400);
+    assert_eq!(
+        k.http(
+            "GET",
+            &format!("/lend/attestation?x=1?nonce={hex}"),
+            b"",
+            false
+        )
+        .0,
+        400
+    );
     let (st, v) = attest(&k, &hex);
     assert_eq!(st, 200, "{v}");
     let b = crate::attest::binding(
