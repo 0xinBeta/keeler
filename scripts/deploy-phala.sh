@@ -12,7 +12,8 @@
 #                           [--instance-type <type>]
 #
 #   --name           the CVM (default keeler-devnet).
-#   --compose        the compose file (default deploy/phala/docker-compose.yml).
+#   --compose        the compose file (default deploy/phala/docker-compose.yml);
+#                    any other needs --name. Variables only as ${NAME}.
 #   --kms            the key manager (default phala). base: Phala's key
 #                    manager on Base (DstackKms), with an app contract owned
 #                    by the key in the Keychain item keeler-base-deployer. That
@@ -56,6 +57,7 @@ phala_dir=$root/deploy/phala
 compose=$phala_dir/docker-compose.yml
 phala=$phala_dir/node_modules/.bin/phala
 name=keeler-devnet
+name_given=false
 kms=phala
 instance_type=tdx.medium
 disk_size=20G
@@ -64,7 +66,7 @@ publish=false
 registry_user=""
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --name) name=${2:?--name needs a CVM name}; shift 2 ;;
+        --name) name=${2:?--name needs a CVM name}; name_given=true; shift 2 ;;
         --compose) compose=${2:?--compose needs a file}; shift 2 ;;
         --kms) kms=${2:?--kms needs phala or base}; shift 2 ;;
         --publish) publish=true; shift ;;
@@ -77,6 +79,10 @@ done
 [[ $kms == phala || $kms == base ]] || { echo "--kms is phala or base, not $kms" >&2; exit 1; }
 [[ -f $compose ]] || { echo "no compose file $compose" >&2; exit 1; }
 compose=$(cd "$(dirname "$compose")" && pwd)/$(basename "$compose")
+if [[ $compose != "$phala_dir/docker-compose.yml" ]] && ! $name_given; then
+    echo "--compose $compose needs --name: without it the compose would replace keeler-devnet's services" >&2
+    exit 1
+fi
 
 if pgrep -f '(^|/)keeler (dealer|keeper) ' >/dev/null; then
     echo "a keeler dealer or keeper runs on this machine: stop it first (two keepers on one key race)" >&2
@@ -89,8 +95,9 @@ if grep -vqE 'image: ghcr\.io/0xinbeta/keeler-keeper@sha256:[0-9a-f]{64}$' <<<"$
     echo "$compose: set every image to the digest image.yml printed" >&2
     exit 1
 fi
-if grep -qE '\$[A-Za-z_]' "$compose"; then
-    echo "$compose: write each variable as \${NAME}" >&2
+if grep -qE '\$[A-Za-z_]' "$compose" ||
+    (($(grep -oE '\$\{' "$compose" | wc -l) != $(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$compose" | wc -l))); then
+    echo "$compose: write each variable as \${NAME}, with no default or other form" >&2
     exit 1
 fi
 compose_vars=$(grep -oE '\$\{[A-Za-z_][A-Za-z0-9_]*\}' "$compose" | sed 's/^\${//; s/}$//' | sort -u)

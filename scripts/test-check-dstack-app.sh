@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Runs scripts/check-dstack-app.sh against a local stub JSON-RPC server that
-# answers as a Base app contract and key manager would, one state at a time:
-# the good state must pass, and each bad state must exit 1 with FAIL lines for
-# its own check only. Also checks the topic and selector constants against
-# keccak-256 of their signatures, a missing app.json and the argument handling.
+# answers as a Base app contract and key manager would, one state at a time,
+# in fast and full mode: the good state must pass, and each bad state must
+# exit 1 with FAIL lines for its own check only. Also checks the topic and
+# selector constants against keccak-256 of their signatures, missing pin
+# files and the argument handling.
 # Usage: scripts/test-check-dstack-app.sh
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -13,18 +14,19 @@ mkdir "$dir/phala" "$dir/empty"
 
 printf '{"docker_compose_file":"services: {}","name":"first"}' >"$dir/phala/keys-app-compose.json"
 printf '{"docker_compose_file":"services: {}","name":"second"}' >"$dir/phala/app-compose.json"
+printf '{"events": {"app-id": "A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1"}}' >"$dir/phala/attestation.json"
 c1=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$dir/phala/keys-app-compose.json")
 c2=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$dir/phala/app-compose.json")
 
 python3 - "$dir/port" "$c1" "$c2" <<'PY' &
-import json, os, sys
+import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 C1, C2 = sys.argv[2], sys.argv[3]
-KMS, APP = "0x" + "2f" * 20, "0x" + "a1" * 20
-OWNER, IMPL = "0x" + "0e" * 20, "0x" + "1e" * 20
+KMS, APP, OTHER_APP = "0x" + "2f" * 20, "0x" + "a1" * 20, "0x" + "a2" * 20
+OWNER, IMPL, KMS_IMPL, DEPLOYER = "0x" + "0e" * 20, "0x" + "1e" * 20, "0x" + "3e" * 20, "0x" + "de" * 20
 D1, D2 = "d1" * 32, "d2" * 32
-IMG_A, IMG_B, IMG_X = "aa" * 32, "bb" * 32, "ee" * 32
+IMG_A, IMG_B, IMG_R, IMG_X = "aa" * 32, "bb" * 32, "cc" * 32, "ee" * 32
 HEAD = 100
 T = {
     "upgraded": "0xbc7cd75a20ee27fd9adebab32041f755214dbc6bffa90cc0225b39da2e5c2d3b",
@@ -37,9 +39,11 @@ T = {
     "image_added": "0x4911843506849c85a5ca6e6e2c01eed2d3ab86baba619517a2aad9d5ab2aeff2",
     "image_removed": "0x99b3cee95daf3138d0c982299cd0264f5b7a61aa629b42b92f3ec8966aa7f6fe",
     "epoch_policy": "0xe5c1e24f26b78aceb121d63b3eb756bb79ea689cf41b624758a1b3bddbbebe73",
+    "deployed": "0xfd86d7f6962eba3b7a3bf9129c06c0b2f885e1c61ef2c9f0dbb856be0deefdee",
 }
 OS_IMAGE_POLICY = "0xbc0346dd2a1caffcfdf89515e8a3ad921515d32b39d8e28334b87bd5a1bdb6aa"
 DEVICE_POLICY = "0x" + "77" * 32
+SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
 padded = lambda a: "0x" + a[2:].rjust(64, "0")
 word = lambda h: "0x" + h.rjust(64, "0")
 
@@ -47,6 +51,10 @@ word = lambda h: "0x" + h.rjust(64, "0")
 def log(address, block, topic, data="0x", *rest):
     return {"address": address, "blockNumber": hex(block), "topics": [T.get(topic, topic), *rest], "data": data,
             "removed": False}
+
+
+def anchor(block, app=APP):
+    return log(KMS, block, "deployed", "0x", padded(app), padded(DEPLOYER))
 
 
 def state(case):
@@ -61,25 +69,39 @@ def state(case):
     kms = [
         log(KMS, 5, "initialized", word("1")),
         log(KMS, 10, "image_added", word(IMG_A)),
+        log(KMS, 20, "image_added", word(IMG_R)),
+        log(KMS, 25, "image_removed", word(IMG_R)),
         log(KMS, 50, "epoch_policy", word("1"), OS_IMAGE_POLICY, word(IMG_B), word("1")),
         log(KMS, 55, "epoch_policy", word("1"), DEVICE_POLICY, word(IMG_X), word("1")),
         log(KMS, 60, "image_removed", word(IMG_A)),
     ]
+    kms += {
+        "noanchor": [],
+        "twoanchors": [anchor(40), anchor(45)],
+        "otheranchor": [anchor(40, OTHER_APP)],
+        "anchorblock": [anchor(41)],
+    }.get(case, [anchor(40)])
     extra = {
         "extraupgraded": [log(APP, 80, "upgraded", "0x", padded("0x" + "2e" * 20))],
         "extradevice": [log(APP, 80, "device_added", word(D2))],
-        "readded": [log(APP, 75, "device_removed", word(D1)), log(APP, 76, "device_added", word(D1))],
+        "readded": [log(APP, 75, "device_removed", word(D1)), log(APP, 76, "device_added", word(D1)),
+                    log(APP, 77, "compose_added", word(C1))],
         "extracompose": [log(APP, 80, "compose_added", word("c3" * 32))],
         "removedcompose": [log(APP, 80, "compose_added", word("c3" * 32)), log(APP, 81, "compose_removed", word("c3" * 32))],
+        "extraimage": [log(KMS, 90, "image_added", word(IMG_X))],
+        "extraepochimage": [log(KMS, 90, "epoch_policy", word("1"), OS_IMAGE_POLICY, word(IMG_X), word("2"))],
     }.get(case, [])
-    if case == "extraimage":
-        kms.append(log(KMS, 90, "image_added", word(IMG_X)))
+    logs = app + kms + extra
+    for i, l in enumerate(logs):
+        l["logIndex"] = hex(i)
     return {
         "owner": padded("0x" + "0f" * 20 if case == "otherowner" else OWNER),
         "impl": padded("0x" + "2e" * 20 if case == "otherimpl" else IMPL),
+        "kms_impl": padded("0x" + "4e" * 20 if case == "otherkmsimpl" else KMS_IMPL),
         "any": word("1" if case == "anydevice" else "0"),
         "tcb": word("0"),
-        "logs": app + extra + kms,
+        "time": int(time.time()) - (3600 if case == "stale" else 5),
+        "logs": logs,
     }
 
 
@@ -104,11 +126,12 @@ class Stub(BaseHTTPRequestHandler):
             result = hex(8453)
         elif method == "eth_blockNumber":
             result = hex(HEAD)
+        elif method == "eth_getBlockByNumber" and params == [hex(HEAD), False]:
+            result = {"number": hex(HEAD), "timestamp": hex(s["time"])}
         elif method == "eth_call" and params[0]["to"] == APP and params[1] == hex(HEAD):
             result = {"0x8da5cb5b": s["owner"], "0x3440a16a": s["any"], "0x0aa58c83": s["tcb"]}.get(params[0]["data"])
-        elif method == "eth_getStorageAt" and params[0] == APP and params[2] == hex(HEAD):
-            if params[1] == "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc":
-                result = s["impl"]
+        elif method == "eth_getStorageAt" and params[1] == SLOT and params[2] == hex(HEAD):
+            result = {APP: s["impl"], KMS: s["kms_impl"]}.get(params[0])
         elif method == "eth_getLogs":
             f = params[0]
             low, high = int(f["fromBlock"], 16), int(f["toBlock"], 16)
@@ -137,17 +160,27 @@ trap 'code=$?; kill "$stub" 2>/dev/null || true; wait "$stub" 2>/dev/null || tru
 python3 - "$dir/phala/app.json" <<'PY'
 import json, sys
 json.dump({
-    "chain_id": 8453, "kms": "0x" + "2F" * 20, "kms_from_block": 5, "app": "0x" + "a1" * 20, "from_block": 40,
+    "chain_id": 8453, "kms": "0x" + "2F" * 20, "kms_implementation": "0x" + "3e" * 20,
+    "kms_created_block": 5, "kms_from_block": 30, "app": "0x" + "a1" * 20, "from_block": 40,
     "owner": "0x" + "0e" * 20, "implementation": "0x" + "1e" * 20,
     "allow_any_device": False, "require_tcb_up_to_date": False,
     "devices": ["d1" * 32], "os_images": ["aa" * 32, "bb" * 32],
     "composes": ["keys-app-compose.json", "app-compose.json"],
 }, open(sys.argv[1], "w"))
 PY
-mkdir "$dir/late"
-cp "$dir/phala/"*compose.json "$dir/late/"
-python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); p["from_block"] = 41; json.dump(p, open(sys.argv[2], "w"))' \
-    "$dir/phala/app.json" "$dir/late/app.json"
+variant() {
+    mkdir "$dir/$1"
+    cp "$dir/phala/"*.json "$dir/$1/"
+    python3 -c 'import json, sys; p = json.load(open(sys.argv[1])); exec(sys.argv[2]); json.dump(p, open(sys.argv[1], "w"))' \
+        "$dir/$1/app.json" "$2"
+}
+variant late 'p["from_block"] = 41'
+variant nosnapshot 'p["os_images"] = ["bb" * 32]'
+variant extrasnapshot 'p["os_images"] = ["aa" * 32, "bb" * 32, "cc" * 32]'
+variant latecreated 'p["kms_created_block"] = 6; p["kms_from_block"] = 30'
+variant otherattest 'p["app"] = "0x" + "a2" * 20'
+mkdir "$dir/noattest"
+cp "$dir/phala/"*compose.json "$dir/phala/app.json" "$dir/noattest/"
 
 for _ in $(seq 50); do
     [[ -s $dir/port ]] && break
@@ -157,8 +190,8 @@ port=$(<"$dir/port")
 
 wrong=0
 expect() {
-    local case=$1 want=$2 pins=${3:-phala} code=0 fails verdict=ok
-    CHECK_DSTACK_PAGE=10 CHECK_DSTACK_RETRIES=1 CHECK_DSTACK_RETRY_DELAY=0 \
+    local case=$1 want=$2 pins=${3:-phala} full=${4:-} code=0 fails verdict=ok
+    CHECK_DSTACK_FULL=$full CHECK_DSTACK_PAGE=10 CHECK_DSTACK_RETRIES=1 CHECK_DSTACK_RETRY_DELAY=0 \
         "$script" "$dir/$pins" "http://127.0.0.1:$port/$case" >"$dir/out" 2>&1 || code=$?
     fails=$(grep '^FAIL' "$dir/out" || true)
     if [[ $want == pass ]]; then
@@ -166,24 +199,40 @@ expect() {
     elif ((code != 1)) || [[ -z $fails ]] || grep -v -E "^FAIL  ($want)" <<<"$fails" >/dev/null; then
         verdict=WRONG
     fi
-    printf '%-5s %s %s (exit %s)\n' "$verdict" "$pins" "$case" "$code"
+    printf '%-5s %s %s%s (exit %s)\n' "$verdict" "$pins" "$case" "${full:+ full}" "$code"
     if [[ $verdict == WRONG ]]; then sed 's/^/      /' "$dir/out"; else sed -n 's/^FAIL/      FAIL/p' "$dir/out"; fi
     if [[ $verdict == WRONG ]]; then wrong=1; fi
 }
 
 expect good pass
+expect good pass phala 1
+expect readded pass
 expect otherowner "owner: 0x(0f){20}, pinned 0x(0e){20}"
-expect otherimpl "implementation: 0x(2e){20}, pinned 0x(1e){20}|Upgraded: 1 events \(0x(1e){20}\), pinned once to 0x(1e){20}"
+expect otherimpl "implementation: 0x(2e){20}, pinned 0x(1e){20}"
+expect otherkmsimpl "key manager implementation: 0x(4e){20}, pinned 0x(3e){20}"
 expect extraupgraded "Upgraded: 2 events"
 expect anydevice "allowAnyDevice: true"
+expect stale "head block: 100, 3[0-9]{3} s old, over 600 s"
 expect extradevice "devices ever added: (d2){32} on chain, not pinned"
-expect readded "device: (d1){32} added 2 times"
 expect extracompose "compose hashes ever added: (c3){32} on chain, not pinned"
 expect removedcompose "compose hashes ever added: (c3){32} on chain, not pinned"
-expect extraimage "OS images ever allowed by the key manager: (ee){32} on chain, not pinned"
+expect noanchor "app creation: AppDeployedViaFactory for the app at blocks none, pinned exactly once at 40"
+expect twoanchors "app creation: AppDeployedViaFactory for the app at blocks \[40, 45\], pinned exactly once at 40"
+expect otheranchor "app creation: AppDeployedViaFactory for the app at blocks none, pinned exactly once at 40"
+expect anchorblock "app creation: AppDeployedViaFactory for the app at blocks \[41\], pinned exactly once at 40"
+expect extraimage "OS images: (ee){32} allowed since block 30, not pinned"
+expect extraepochimage "OS images: (ee){32} allowed since block 30, not pinned"
+expect extraimage "OS images allowed at kms_from_block or since: (ee){32} on chain, not pinned" phala 1
+expect good pass nosnapshot
+expect good "OS images allowed at kms_from_block or since: (aa){32} on chain, not pinned" nosnapshot 1
+expect good pass extrasnapshot
+expect good "OS images allowed at kms_from_block or since: (cc){32} pinned, not on chain" extrasnapshot 1
+expect good "key manager: Initialized\(1\) not within the logs read from block 6" latecreated 1
+expect good "app creation: .*\[40\], pinned exactly once at 41|Upgraded: 0 events|devices ever added: (d1){32} pinned, not on chain|compose hashes ever added: [0-9a-f]{64} pinned, not on chain" late
 expect rpcerror "eth_getLogs: RPC error .*stub: no eth_getLogs.* after 2 tries"
 expect truncated "eth_getLogs: unreadable reply .* after 2 tries"
-expect good "app: no Initialized\(1\) from block 41 on|Upgraded: 0 events|devices ever added: (d1){32} pinned, not on chain|compose hashes ever added: [0-9a-f]{64} pinned, not on chain" late
+expect good "attestation.json: app-id (A1){20} is not app.json's app 0x(a2){20}" otherattest
+expect good "attestation.json: .*/noattest/attestation.json is missing" noattest
 expect good "app.json: .*/empty/app.json is missing or not JSON" empty
 
 args() {
@@ -236,6 +285,8 @@ signatures = {
     "TOPIC_DEVICE_ADDED_BYTES32": "DeviceAdded(bytes32)",
     "TOPIC_DEVICE_REMOVED_BYTES32": "DeviceRemoved(bytes32)",
     "TOPIC_OS_IMAGE_HASH_ADDED_BYTES32": "OsImageHashAdded(bytes32)",
+    "TOPIC_OS_IMAGE_HASH_REMOVED_BYTES32": "OsImageHashRemoved(bytes32)",
+    "TOPIC_APP_DEPLOYED_VIA_FACTORY_ADDRESS_ADDRESS": "AppDeployedViaFactory(address,address)",
     "TOPIC_EPOCH_POLICY_CHANGED_BYTES32_BYTES32_UINT256_BOOL": "EpochPolicyChanged(bytes32,bytes32,uint256,bool)",
     "POLICY_OS_IMAGE": "os-image",
     "SELECTOR_OWNER": "owner()",
