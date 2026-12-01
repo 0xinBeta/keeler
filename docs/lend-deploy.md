@@ -336,11 +336,13 @@ pinning it: an owner, implementation, device, compose hash or OS image this repo
 account for is what the check exists to catch.
 
 The RPC: the default, Tenderly's public Base gateway, serves logs of any age at 1,000 blocks per
-call; reading the key manager from its creation (block 33,267,739) is over 31,000 calls and takes
-hours. `CHECK_DSTACK_PAGE` sets the blocks per call for an RPC that allows more; each call is tried
+call; reading the key manager from its creation (block 33,267,739) was 31,513 calls on 2026-12-01
+(1,823 logs, 23 OS images ever added), which at the four calls a second it answered one client is
+over two hours. `CHECK_DSTACK_PAGE` sets the blocks per call for an RPC that allows more; each call is tried
 6 times (`CHECK_DSTACK_RETRIES`, default 5 retries) with a doubling delay (`CHECK_DSTACK_RETRY_DELAY`,
-default 3 s). Base's own public RPC refuses `eth_getLogs`, and PublicNode's serves 50,000 blocks per
-call but only about the last 13.7 million blocks. `scripts/test-check-dstack-app.sh` runs the check
+default 3 s). On 2026-12-01 Base's own public RPC answered every `eth_getLogs` with "request limit
+reached", and PublicNode's served 50,000 blocks per call but only about the last 13.7 million
+blocks. `scripts/test-check-dstack-app.sh` runs the check
 against a stub RPC in CI.
 
 ## When the live check fails
